@@ -9,4 +9,5 @@ langchain-aws
 langchain-chroma
 langchain-tavily
 langgraph
-langgraph-checkpoint-sqlite
+langgraph-checkpoint-postgres
+psycopg[binary]

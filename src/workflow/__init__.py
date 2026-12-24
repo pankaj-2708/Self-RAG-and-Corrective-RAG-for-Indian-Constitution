@@ -11,16 +11,9 @@ sys.path.append(
 )
 
 import os
-import yaml
 from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from contextlib import asynccontextmanager
-
-# ── Load workflow config ───────────────────────────────────────────────────────
-_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.yaml")
-with open(_CONFIG_PATH, "r") as _f:
-    _cfg = yaml.safe_load(_f)
-_DEFAULT_DB_PATH = _cfg["workflow"]["db_path"]
 
 from workflow.state import schema
 from workflow.nodes import (
@@ -145,11 +138,19 @@ graph.add_conditional_edges(
 )
 
 
+_initialized_uris: set[str] = set()
+
+
 @asynccontextmanager
-async def get_workflow(db_path: str = None):
-    if db_path is None:
-        db_path = _DEFAULT_DB_PATH
-    async with AsyncSqliteSaver.from_conn_string(db_path) as ck_ptr:
+async def get_workflow(db_uri: str | None = None):
+    if db_uri is None:
+        db_uri = os.getenv("CHECKPOINTER_DB_URI")
+    if not db_uri:
+        raise ValueError("CHECKPOINTER_DB_URI environment variable is not set")
+    async with AsyncPostgresSaver.from_conn_string(db_uri) as ck_ptr:
+        if db_uri not in _initialized_uris:
+            await ck_ptr.setup()
+            _initialized_uris.add(db_uri)
         workflow = graph.compile(checkpointer=ck_ptr)
         yield workflow, ck_ptr
 

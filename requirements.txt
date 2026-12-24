@@ -9,7 +9,8 @@ langchain-chroma
 langchain-tavily
 langgraph
 langsmith
-langgraph-checkpoint-sqlite
+langgraph-checkpoint-postgres
+psycopg[binary]
 mlflow
 pandas
 deepeval

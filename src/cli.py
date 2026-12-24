@@ -6,7 +6,7 @@ import logging
 import time
 
 import asyncio
-from .workflow import get_workflow
+from workflow import get_workflow
 import argparse
 import uuid
 from rich.console import Console

@@ -37,9 +37,6 @@ retriever:
 web_search:
   max_results: 2                  # Tavily results per query
 
-workflow:
-  db_path: "statedb.db"           # SQLite checkpoint database (relative to project root)
-
 pipeline_defaults:
   # These are the defaults used by cli.py and Backend/main.py when starting a new thread
   k: 2
