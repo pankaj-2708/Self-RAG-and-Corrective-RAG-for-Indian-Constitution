@@ -11,7 +11,7 @@ REQUIRED_ENV_VARS: tuple[str, ...] = (
     "AWS_BEARER_TOKEN_BEDROCK",
     "TAVILY_API_KEY",
     "CHECKPOINTER_DB_URI",
-    "DATABASE_URL",
+    "BACKEND_DB_URI",
 )
 
 
@@ -108,7 +108,7 @@ def _load_env() -> EnvConfig:
         aws_bearer_token_bedrock=os.environ["AWS_BEARER_TOKEN_BEDROCK"],
         tavily_api_key=os.environ["TAVILY_API_KEY"],
         checkpointer_db_uri=os.environ["CHECKPOINTER_DB_URI"],
-        database_url=os.environ["DATABASE_URL"],
+        database_url=os.environ["BACKEND_DB_URI"],
         langsmith_tracing_v2=os.getenv("LANGSMITH_TRACING_V2"),
         langsmith_endpoint=os.getenv("LANGSMITH_ENDPOINT"),
         langsmith_api_key=os.getenv("LANGSMITH_API_KEY"),

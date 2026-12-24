@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "a2a-sdk>=1.1.5",
+    "alembic>=1.20.1",
     "arize-phoenix>=17.19.0",
     "awscli>=1.46.1",
     "boto3>=1.43.105",
@@ -45,6 +46,7 @@ dependencies = [
     "rich>=14.3.4",
     "scikit-learn>=1.8.0",
     "selenium>=4.43.0",
+    "sqlalchemy>=2.1.10",
     "tqdm>=4.67.3",
     "uvicorn>=0.30.0",
 ]
