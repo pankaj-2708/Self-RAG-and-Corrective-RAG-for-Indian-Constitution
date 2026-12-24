@@ -1,12 +1,6 @@
 import json
-import os
-import yaml
+from apps.api.config import config
 from constitution_rag.workflow import get_workflow
-
-_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.yaml")
-with open(_CONFIG_PATH, "r") as _f:
-    _cfg = yaml.safe_load(_f) or {}
-_pipeline_defaults = _cfg.get("pipeline_defaults", {})
 
 
 def _preview_text(value, limit=120):
@@ -32,7 +26,7 @@ def _context_title(value):
         lowered = cleaned.lower()
         if lowered.startswith("title -") or lowered.startswith("article -"):
             return cleaned.split(" - ", 1)[-1].strip() or cleaned
-        return cleaned[:80]
+        return cleaned[: config.streaming.context_title_max_length]
     return ""
 
 
@@ -63,7 +57,10 @@ def _extract_node_details(node_name: str, data: dict) -> dict:
             contexts = data.get("retrieved_contexts") or []
             return {
                 "retrieved_count": len(contexts),
-                "retrieved_previews": [_preview_text(c, 120) for c in contexts],
+                "retrieved_previews": [
+                    _preview_text(c, config.streaming.retrieved_preview_max_length)
+                    for c in contexts
+                ],
                 "retrieved_titles": [_context_title(c) for c in contexts],
             }
 
@@ -114,7 +111,10 @@ def _extract_node_details(node_name: str, data: dict) -> dict:
         case "check_answer_grounded_node":
             return {
                 "is_grounded": data.get("is_grounded"),
-                "evidence_preview": _preview_text(data.get("evidence") or "", 150),
+                "evidence_preview": _preview_text(
+                    data.get("evidence") or "",
+                    config.streaming.evidence_preview_max_length,
+                ),
             }
 
         case "revise_answer_node":
@@ -125,7 +125,7 @@ def _extract_node_details(node_name: str, data: dict) -> dict:
                 "is_relevant": data.get("is_answer_relevant"),
                 "explanation_preview": _preview_text(
                     data.get("relevance_explanation") or "",
-                    150,
+                    config.streaming.explanation_preview_max_length,
                 ),
             }
 
@@ -138,26 +138,19 @@ def _extract_node_details(node_name: str, data: dict) -> dict:
 
 def _build_initial_state(user_query: str, is_existing: bool) -> dict:
     """Build the initial LangGraph state for a new or existing thread."""
+    defaults = config.pipeline_defaults
     state = {
         "user_query": user_query,
-        "k": _pipeline_defaults.get("k", 2),
-        "max_retriever_queries": _pipeline_defaults.get("max_retriever_queries", 3),
-        "max_retry_for_groundness_checking": _pipeline_defaults.get(
-            "max_retry_for_groundness_checking", 1
-        ),
-        "max_retry_for_answer_relevant_checking": _pipeline_defaults.get(
-            "max_retry_for_answer_relevant_checking", 1
-        ),
+        "k": defaults.k,
+        "max_retriever_queries": defaults.max_retriever_queries,
+        "max_retry_for_groundness_checking": defaults.max_retry_for_groundness_checking,
+        "max_retry_for_answer_relevant_checking": defaults.max_retry_for_answer_relevant_checking,
     }
     if not is_existing:
         state.update(
             {
-                "max_turns_before_summarisation": _pipeline_defaults.get(
-                    "max_turns_before_summarisation", 2
-                ),
-                "messages_to_include": _pipeline_defaults.get(
-                    "messages_to_include", 0
-                ),
+                "max_turns_before_summarisation": defaults.max_turns_before_summarisation,
+                "messages_to_include": defaults.messages_to_include,
                 "input_tokens": 0,
                 "output_tokens": 0,
             }

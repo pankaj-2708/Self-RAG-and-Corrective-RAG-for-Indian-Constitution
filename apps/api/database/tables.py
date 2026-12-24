@@ -1,0 +1,53 @@
+from datetime import datetime
+
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, func
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class BaseClass(DeclarativeBase):
+    pass
+
+
+class User(BaseClass):
+    __tablename__ = "user"
+
+    user_id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_name: Mapped[str] = mapped_column(String, nullable=False)
+    email: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    password_hash: Mapped[str] = mapped_column(String, nullable=False)
+    google_sub: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class Threads(BaseClass):
+    __tablename__ = "threads"
+
+    thread_id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, ForeignKey("user.user_id"))
+    title: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_threads_user_id_updated_at", "user_id", "updated_at"),
+    )
+
+
+class UsageEvents(BaseClass):
+    __tablename__ = "usage_events"
+
+    usage_event_id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, ForeignKey("user.user_id"))
+    thread_id: Mapped[str] = mapped_column(String, ForeignKey("threads.thread_id"))
+    input_token_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    output_token_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_usage_events_user_id_created_at", "user_id", "created_at"),
+    )
