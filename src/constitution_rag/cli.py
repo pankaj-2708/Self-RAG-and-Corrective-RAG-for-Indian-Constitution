@@ -6,7 +6,7 @@ import logging
 import time
 
 import asyncio
-from workflow import get_workflow
+from constitution_rag.workflow import get_workflow
 import argparse
 import uuid
 from rich.console import Console
@@ -119,5 +119,9 @@ async def main():
             )
 
 
-if __name__ == "__main__":
+def run():
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    run()

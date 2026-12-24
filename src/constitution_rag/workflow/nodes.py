@@ -1,8 +1,8 @@
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 import asyncio
 
-from workflow.state import schema
-from workflow.config import (
+from .state import schema
+from .config import (
     decision_model,
     retrieval_decider_model,
     query_gen_model,
@@ -20,7 +20,7 @@ from workflow.config import (
     guardrail_identifier,
     guardrail_version,
 )
-from workflow.schemas import (
+from .schemas import (
     parser_for_retrieval_decider_node,
     parser_for_is_relevant_node,
     parser_for_answer_from_context_node,
@@ -32,7 +32,7 @@ from workflow.schemas import (
     parser_for_retriever_query_node,
     parser_for_web_search_query_node,
 )
-from workflow.prompts import (
+from .prompts import (
     sys_prompt_for_retrieval_decider_node,
     sys_prompt_for_is_relevant_node,
     sys_prompt_for_answer_from_context_node,

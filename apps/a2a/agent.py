@@ -18,20 +18,11 @@ from a2a.server.events import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
-import sys
 import os
 import json
 
-sys.path.append(
-    os.path.abspath(
-        os.path.join(
-            os.path.dirname(__file__),
-            "..",
-        )
-    )
-)
-from src.workflow import get_workflow
-from utils import _extract_node_details
+from constitution_rag.workflow import get_workflow
+from apps.a2a.utils import _extract_node_details
 
 
 skill = AgentSkill(

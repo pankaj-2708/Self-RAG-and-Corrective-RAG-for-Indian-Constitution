@@ -1,4 +1,4 @@
-from workflow.state import schema
+from .state import schema
 
 
 def retrieval_decider_condition(state: schema):

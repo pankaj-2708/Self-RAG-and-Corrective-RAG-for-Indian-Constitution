@@ -1,7 +1,7 @@
 import json
 import os
 import yaml
-from src.workflow import get_workflow
+from constitution_rag.workflow import get_workflow
 
 _CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.yaml")
 with open(_CONFIG_PATH, "r") as _f:

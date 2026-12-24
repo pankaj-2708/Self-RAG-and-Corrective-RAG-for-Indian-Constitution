@@ -1,7 +1,11 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "constitution-rag"
 version = "0.1.0"
-description = "Add your description here"
+description = "Self-RAG and Corrective-RAG for the Indian Constitution and IPC"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -10,6 +14,7 @@ dependencies = [
     "awscli>=1.46.1",
     "boto3>=1.43.105",
     "faiss-cpu>=1.13.2",
+    "fastapi>=0.115.0",
     "html5lib>=1.1",
     "ipykernel>=7.2.0",
     "jupyter>=1.1.1",
@@ -29,8 +34,11 @@ dependencies = [
     "pandas>=3.0.2",
     "pdfplumber>=0.11.9",
     "psycopg[binary]>=3.3.10",
+    "pydantic>=2.0.0",
     "pymupdf>=1.27.2.2",
     "pypdf>=6.10.2",
+    "python-dotenv>=1.0.0",
+    "pyyaml>=6.0.0",
     "ragas>=0.4.3",
     "rapidfuzz>=3.14.5",
     "requests>=2.33.1",
@@ -38,4 +46,28 @@ dependencies = [
     "scikit-learn>=1.8.0",
     "selenium>=4.43.0",
     "tqdm>=4.67.3",
+    "uvicorn>=0.30.0",
 ]
+
+[project.optional-dependencies]
+api = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "boto3>=1.43.105",
+    "pyyaml>=6.0.0",
+    "python-dotenv>=1.0.0",
+    "pydantic>=2.0.0",
+    "langchain-core>=0.3.0",
+    "langchain-aws>=1.6.1",
+    "langchain-chroma>=1.1.0",
+    "langchain-tavily>=0.2.18",
+    "langgraph>=1.1.6",
+    "langgraph-checkpoint-postgres>=3.3.0",
+    "psycopg[binary]>=3.3.10",
+]
+
+[project.scripts]
+constitution-rag = "constitution_rag.cli:run"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/constitution_rag"]

@@ -3,9 +3,9 @@ uv.lock
 venv/
 
 node_modules/
-frontend/node_modules/
+apps/web/node_modules/
 dist/
-frontend/dist/
+apps/web/dist/
 
 data/knowledge_graph.json
 data/knowledge_graph2.json

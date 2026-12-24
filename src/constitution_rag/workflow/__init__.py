@@ -1,22 +1,10 @@
 import os
-import sys
-
-sys.path.append(
-    os.path.abspath(
-        os.path.join(
-            os.path.dirname(__file__),
-            "..",
-        )
-    )
-)
-
-import os
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from contextlib import asynccontextmanager
 
-from workflow.state import schema
-from workflow.nodes import (
+from .state import schema
+from .nodes import (
     retrieval_decider_node,
     retrieve_node,
     direct_generation_node,
@@ -38,7 +26,7 @@ from workflow.nodes import (
     input_guardrail_node,
     output_guardrail_node,
 )
-from workflow.edges import (
+from .edges import (
     retrieval_decider_condition,
     is_relevant_condition,
     is_grounded_condition,
@@ -156,10 +144,14 @@ async def get_workflow(db_uri: str | None = None):
 
 
 # Try compiling a checkpointer-less workflow just for drawing the mermaid graph
-try:
-    _temp_workflow = graph.compile()
-    graph_png_bytes = _temp_workflow.get_graph().draw_mermaid_png()
-    with open("workflow_image.png", "wb") as f:
-        f.write(graph_png_bytes)
-except Exception as e:
-    print(f"Skipping workflow_image.png generation: {e}")
+_assets_dir = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..", "assets")
+)
+if os.path.isdir(_assets_dir):
+    try:
+        _temp_workflow = graph.compile()
+        graph_png_bytes = _temp_workflow.get_graph().draw_mermaid_png()
+        with open(os.path.join(_assets_dir, "workflow_image.png"), "wb") as f:
+            f.write(graph_png_bytes)
+    except Exception as e:
+        print(f"Skipping workflow_image.png generation: {e}")

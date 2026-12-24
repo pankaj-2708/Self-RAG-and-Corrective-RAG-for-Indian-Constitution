@@ -7,7 +7,7 @@ import os
 import yaml
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(SCRIPT_DIR, "workflow", "config.yaml")
+CONFIG_PATH = os.path.join(SCRIPT_DIR, "..", "workflow", "config.yaml")
 with open(CONFIG_PATH, "r") as f:
     wf_config = yaml.safe_load(f)
 
@@ -16,7 +16,7 @@ embeddings = BedrockEmbeddings(
     model_id=model_name, region_name=wf_config["models"]["region"]
 )
 
-data_dir = os.path.join(os.path.dirname(__file__), "../data")
+data_dir = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "..", "data"))
 
 data = {}
 with open(os.path.join(data_dir, "articles.json"), "r") as f:

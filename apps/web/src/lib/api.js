@@ -17,7 +17,7 @@ class ApiError extends Error {
   }
 }
 
-const OFFLINE = `Can't reach the API at ${apiOrigin}. Start the backend with \`uvicorn main:app --reload\` from src/Backend, then try again.`
+const OFFLINE = `Can't reach the API at ${apiOrigin}. Start the backend with \`uvicorn apps.api.main:app --reload\`, then try again.`
 
 /**
  * GET /all_chats — every saved thread with its message history.

@@ -1,4 +1,4 @@
-from workflow.schemas import (
+from .schemas import (
     parser_for_retrieval_decider_node,
     parser_for_is_relevant_node,
     parser_for_answer_from_context_node,

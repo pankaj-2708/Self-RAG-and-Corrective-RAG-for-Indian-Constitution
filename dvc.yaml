@@ -1,8 +1,8 @@
 stages:
   standalone_retriever:
-    cmd: python ./evals/Component_level/0_retriever.py
+    cmd: python ./evals/component/0_retriever.py
     deps:
-      - ./evals/Component_level/0_retriever.py
+      - ./evals/component/0_retriever.py
       - ./data/test_set.csv       
     params:
       - standalone_retriever.test_set
@@ -24,9 +24,9 @@ stages:
       - ./data/standalone_retriever_eval.csv
 
   standalone_generator:
-    cmd: python ./evals/Component_level/1_generator.py
+    cmd: python ./evals/component/1_generator.py
     deps:
-      - ./evals/Component_level/1_generator.py
+      - ./evals/component/1_generator.py
       - ./data/test_set.csv
     params:
       - standalone_generator.test_set
@@ -48,11 +48,11 @@ stages:
       - ./data/standalone_generator_eval.csv
 
   pipeline_eval:
-    cmd: python ./evals/PipelineLevel/eval.py
+    cmd: python ./evals/pipeline/eval.py
     deps:
-      - ./evals/PipelineLevel/eval.py
+      - ./evals/pipeline/eval.py
       - ./data/test_set.csv
-      - ./src/workflow
+      - ./src/constitution_rag/workflow
     params:
       - pipeline_eval.test_set
       - pipeline_eval.output

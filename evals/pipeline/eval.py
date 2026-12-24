@@ -5,10 +5,6 @@ import sys
 
 # Resolve paths and check execution parameter before loading heavy modules or telemetry
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "../.."))
-if PROJECT_ROOT not in sys.path:
-    sys.path.append(PROJECT_ROOT)
-
 DATA_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "../../data"))
 PARAMS_PATH = os.path.abspath(os.path.join(DATA_DIR, "../params.yaml"))
 
@@ -50,7 +46,7 @@ from deepeval.metrics import (
     ContextualRelevancyMetric,
 )
 from deepeval.models import AmazonBedrockModel
-from src.workflow import get_workflow
+from constitution_rag.workflow import get_workflow
 from dotenv import load_dotenv
 
 load_dotenv()

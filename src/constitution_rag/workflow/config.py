@@ -93,9 +93,10 @@ judge_model = ChatBedrockConverse(**_r1_kwargs, temperature=_models["r1_temperat
 critic_model = ChatBedrockConverse(**_r1_kwargs, temperature=_models["r1_temperature"])
 
 # ── Vector store ───────────────────────────────────────────────────────────────
-_vs_path = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", _vs["persist_directory"])
+_project_root = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..")
 )
+_vs_path = os.path.join(_project_root, _vs["persist_directory"])
 vector_store = Chroma(
     collection_name=_vs["collection_name"],
     persist_directory=_vs_path,

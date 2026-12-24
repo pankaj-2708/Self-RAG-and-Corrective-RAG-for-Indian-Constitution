@@ -4,8 +4,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import messages_to_dict
 
-from Backend.utility_stream import run_workflow
-from src.workflow import get_workflow
+from apps.api.streaming import run_workflow
+from constitution_rag.workflow import get_workflow
 
 app = FastAPI()
 app.add_middleware(
