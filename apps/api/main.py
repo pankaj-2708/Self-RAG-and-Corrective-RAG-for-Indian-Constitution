@@ -3,18 +3,28 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import messages_to_dict
+from starlette.middleware.sessions import SessionMiddleware
 
+from apps.api.auth import AuthError, auth_error_handler, auth_router
 from apps.api.config import config
 from apps.api.streaming import run_workflow
 from constitution_rag.workflow import get_workflow
 
-app = FastAPI()
+app = FastAPI(root_path=config.server.root_path)
+app.add_exception_handler(AuthError, auth_error_handler)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=config.auth.session_secret,
+    same_site="lax",
+    https_only=config.auth.cookie_secure,
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=config.cors.allow_origins,
     allow_methods=config.cors.allow_methods,
     allow_headers=config.cors.allow_headers,
 )
+app.include_router(auth_router)
 
 
 @app.get("/all_chats")

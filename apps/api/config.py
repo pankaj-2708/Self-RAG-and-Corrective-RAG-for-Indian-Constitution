@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from typing import Literal
 
 from dotenv import load_dotenv
 
@@ -12,6 +13,9 @@ REQUIRED_ENV_VARS: tuple[str, ...] = (
     "TAVILY_API_KEY",
     "CHECKPOINTER_DB_URI",
     "BACKEND_DB_URI",
+    "JWT_SECRET",
+    "PASSWORD_PEPPER",
+    "SESSION_SECRET",
 )
 
 
@@ -21,6 +25,7 @@ class ServerConfig:
 
     host: str = "0.0.0.0"
     port: int = 8000
+    root_path: str = "/api"
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,27 @@ class DatabaseConfig:
 
 
 @dataclass(frozen=True)
+class AuthConfig:
+    """Authentication, JWT cookie, password hashing, and OIDC settings."""
+
+    jwt_secret: str
+    password_pepper: str
+    session_secret: str
+    cookie_name: str = "sessionId"
+    session_ttl_seconds: int = 7 * 24 * 60 * 60
+    cookie_secure: bool = False
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    cookie_path: str = "/"
+    jwt_algorithm: str = "HS256"
+    google_client_id: str | None = None
+    google_client_secret: str | None = None
+    google_redirect_uri: str = "http://localhost/api/auth/google"
+    google_server_metadata_url: str = (
+        "https://accounts.google.com/.well-known/openid-configuration"
+    )
+
+
+@dataclass(frozen=True)
 class EnvConfig:
     """Environment variables required or optionally used by the API."""
 
@@ -85,6 +111,7 @@ class AppConfig:
     """Top-level configuration container for the API."""
 
     env: EnvConfig
+    auth: AuthConfig
     server: ServerConfig = field(default_factory=ServerConfig)
     cors: CorsConfig = field(default_factory=CorsConfig)
     pipeline_defaults: PipelineDefaultsConfig = field(
@@ -116,9 +143,32 @@ def _load_env() -> EnvConfig:
     )
 
 
+def _parse_bool(value: str | None, default: bool = False) -> bool:
+    """Parse a boolean environment variable."""
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _load_auth_config() -> AuthConfig:
+    """Load auth configuration from environment variables."""
+    return AuthConfig(
+        jwt_secret=os.environ["JWT_SECRET"],
+        password_pepper=os.environ["PASSWORD_PEPPER"],
+        session_secret=os.environ["SESSION_SECRET"],
+        cookie_secure=_parse_bool(os.getenv("AUTH_COOKIE_SECURE"), default=False),
+        google_client_id=os.getenv("GOOGLE_CLIENT_ID") or None,
+        google_client_secret=os.getenv("GOOGLE_CLIENT_SECRET") or None,
+        google_redirect_uri=os.getenv(
+            "GOOGLE_REDIRECT_URI", "http://localhost/api/auth/google"
+        ),
+    )
+
+
 def load_config() -> AppConfig:
     """Load environment variables and return an AppConfig with defaults."""
-    return AppConfig(env=_load_env())
+    env = _load_env()
+    return AppConfig(env=env, auth=_load_auth_config())
 
 
 config: AppConfig = load_config()
