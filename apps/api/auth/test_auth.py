@@ -1,64 +1,132 @@
-"""Unit and integration tests for the authentication endpoints."""
+"""Unit and integration tests for authentication and session refresh endpoints."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from http.cookies import SimpleCookie
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
 import jwt
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
+from starlette.middleware.sessions import SessionMiddleware
 
-from apps.api.auth.security import create_access_token, hash_password, verify_password
+from apps.api.auth import AuthError, auth_error_handler, auth_router
+from apps.api.auth.security import (
+    hash_password,
+    hash_refresh_secret,
+    parse_refresh_token,
+    verify_password,
+)
 from apps.api.config import config
 from apps.api.database.setup import get_session
+from apps.api.database.tables import Session as UserSession
 from apps.api.database.tables import User
-from apps.api.main import app
+
+
+class _FakeScalarList:
+    def __init__(self, items: list[object]) -> None:
+        self._items = items
+
+    def all(self) -> list[object]:
+        return self._items
 
 
 class _FakeResult:
-    def __init__(self, user: User | None) -> None:
-        self._user = user
+    def __init__(self, items: list[object]) -> None:
+        self._items = items
 
-    def scalar_one_or_none(self) -> User | None:
-        return self._user
+    def scalar_one_or_none(self) -> object | None:
+        return self._items[0] if self._items else None
+
+    def scalars(self) -> _FakeScalarList:
+        return _FakeScalarList(self._items)
 
 
 class _FakeAsyncSession:
-    """In-memory async session stub for User queries and commits."""
+    """In-memory async session stub for User and Session queries/commits."""
 
     def __init__(self) -> None:
         self.users: dict[str, User] = {}
+        self.sessions: dict[UUID, UserSession] = {}
+        self._pending: list[object] = []
 
     async def execute(self, stmt) -> _FakeResult:  # type: ignore[no-untyped-def]
-        # Extract the single equality criterion from `select(User).where(...)`.
-        criterion = stmt._where_criteria[0]
-        col_name = criterion.left.key
-        value = criterion.right.value
-        for user in self.users.values():
-            if getattr(user, col_name) == value:
-                return _FakeResult(user)
-        return _FakeResult(None)
+        entity = stmt.column_descriptions[0]["entity"]
 
-    def add(self, user: User) -> None:
-        self._pending = user
+        if entity is User:
+            criterion = stmt._where_criteria[0]
+            col_name = criterion.left.key
+            value = criterion.right.value
+            matches = [
+                u for u in self.users.values() if getattr(u, col_name) == value
+            ]
+            return _FakeResult(matches)
+
+        if entity is UserSession:
+            criteria = list(stmt._where_criteria)
+            if len(criteria) == 1:
+                sid = criteria[0].right.value
+                sess = self.sessions.get(sid)
+                return _FakeResult([sess] if sess is not None else [])
+
+            # Active session query: user_id == ?, revoked_at IS NULL, expires_at > now
+            user_id = criteria[0].right.value
+            now = criteria[2].right.value
+            active = [
+                s
+                for s in self.sessions.values()
+                if s.user_id == user_id
+                and s.revoked_at is None
+                and s.expires_at > now
+            ]
+            active.sort(key=lambda s: (s.rotated_at or s.created_at, s.created_at))
+            return _FakeResult(active)
+
+        raise AssertionError(f"Unsupported entity in fake session: {entity}")
+
+    def add(self, obj: object) -> None:
+        self._pending.append(obj)
 
     async def commit(self) -> None:
-        user = getattr(self, "_pending", None)
-        if user is None:
-            return
-        for existing in self.users.values():
-            if existing.email == user.email or (
-                user.google_sub is not None and existing.google_sub == user.google_sub
-            ):
-                raise IntegrityError("duplicate", params=None, orig=Exception("dup"))
-        self.users[user.user_id] = user
-        self._pending = None
+        for obj in self._pending:
+            if isinstance(obj, User):
+                for existing in self.users.values():
+                    if existing.email == obj.email or (
+                        obj.google_sub is not None
+                        and existing.google_sub == obj.google_sub
+                    ):
+                        raise IntegrityError(
+                            "duplicate", params=None, orig=Exception("dup")
+                        )
+                self.users[obj.user_id] = obj
+            elif isinstance(obj, UserSession):
+                self.sessions[obj.id] = obj
+        self._pending.clear()
 
     async def rollback(self) -> None:
-        self._pending = None
+        self._pending.clear()
+
+
+def _get_set_cookies(response) -> dict[str, dict[str, str]]:  # type: ignore[no-untyped-def]
+    """Parse all Set-Cookie headers into {name: {value, httponly, samesite, path, max-age}}."""
+    parsed: dict[str, dict[str, str]] = {}
+    for header in response.headers.get_list("set-cookie"):
+        cookie = SimpleCookie()
+        cookie.load(header)
+        for name, morsel in cookie.items():
+            parsed[name] = {
+                "value": morsel.value,
+                "path": morsel["path"],
+                "samesite": morsel["samesite"].lower(),
+                "max-age": morsel["max-age"],
+                "httponly": "httponly" if morsel["httponly"] else "",
+            }
+    return parsed
 
 
 @pytest.fixture()
@@ -68,6 +136,16 @@ def fake_db() -> _FakeAsyncSession:
 
 @pytest.fixture()
 def client(fake_db: _FakeAsyncSession) -> TestClient:
+    app = FastAPI()
+    app.add_exception_handler(AuthError, auth_error_handler)
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key=config.auth.session_secret,
+        same_site="lax",
+        https_only=config.auth.cookie_secure,
+    )
+    app.include_router(auth_router)
+
     async def _override_session():  # type: ignore[no-untyped-def]
         yield fake_db
 
@@ -84,7 +162,9 @@ def test_password_hashing_uses_pepper_and_argon2() -> None:
     assert verify_password("wrong-password", hashed) is False
 
 
-def test_signup_success_conflict_and_validation(client: TestClient) -> None:
+def test_signup_issues_short_lived_jwt_and_refresh_cookie(
+    client: TestClient, fake_db: _FakeAsyncSession
+) -> None:
     resp = client.post(
         "/auth/signup-using-password",
         json={"email": "Alice@Example.COM ", "password": "strongpassword123"},
@@ -93,11 +173,41 @@ def test_signup_success_conflict_and_validation(client: TestClient) -> None:
     body = resp.json()
     assert body["email"] == "alice@example.com"
     assert isinstance(body["id"], str) and body["id"]
-    assert "sessionId" in resp.cookies
-    set_cookie = resp.headers["set-cookie"].lower()
-    assert "httponly" in set_cookie
-    assert "samesite=lax" in set_cookie
-    assert "path=/" in set_cookie
+
+    cookies = _get_set_cookies(resp)
+    assert "sessionId" in cookies
+    assert "refreshToken" in cookies
+
+    session_cookie = cookies["sessionId"]
+    assert session_cookie["httponly"] == "httponly"
+    assert session_cookie["samesite"] == "lax"
+    assert session_cookie["path"] == "/"
+    assert int(session_cookie["max-age"]) == config.auth.access_ttl_seconds
+
+    refresh_cookie = cookies["refreshToken"]
+    assert refresh_cookie["httponly"] == "httponly"
+    assert refresh_cookie["samesite"] == "lax"
+    assert refresh_cookie["path"] == "/api/auth/session"
+    assert int(refresh_cookie["max-age"]) == config.auth.refresh_ttl_seconds
+
+    # JWT contains sub, sid, iat, exp
+    claims = jwt.decode(
+        session_cookie["value"],
+        config.auth.jwt_secret,
+        algorithms=[config.auth.jwt_algorithm],
+    )
+    assert claims["sub"] == body["id"]
+    assert "sid" in claims and UUID(claims["sid"])
+    assert "iat" in claims and "exp" in claims
+
+    # Raw secret is never stored; SHA-256 hash matches session row
+    sid, secret = parse_refresh_token(refresh_cookie["value"])
+    assert str(sid) == claims["sid"]
+    db_session = fake_db.sessions[sid]
+    assert db_session.token_hash == hash_refresh_secret(secret)
+    assert db_session.token_hash != secret
+    assert db_session.prev_hash is None
+    assert db_session.revoked_at is None
 
     # Duplicate email (different casing) -> 409
     dup = client.post(
@@ -123,23 +233,22 @@ def test_signin_success_and_generic_401(
     )
     client.cookies.clear()
 
-    # Valid credentials -> 200 + sessionId cookie
     ok = client.post(
         "/auth/signin-using-password",
         json={"email": "BOB@example.com", "password": "secretpassword123"},
     )
     assert ok.status_code == 200
     assert ok.json()["email"] == "bob@example.com"
-    assert "sessionId" in ok.cookies
+    cookies = _get_set_cookies(ok)
+    assert "sessionId" in cookies
+    assert "refreshToken" in cookies
 
-    # Wrong password -> 401
     wrong_pw = client.post(
         "/auth/signin-using-password",
         json={"email": "bob@example.com", "password": "wrong"},
     )
     assert wrong_pw.status_code == 401
 
-    # Unknown email -> same 401
     unknown = client.post(
         "/auth/signin-using-password",
         json={"email": "nobody@example.com", "password": "secretpassword123"},
@@ -147,7 +256,6 @@ def test_signin_success_and_generic_401(
     assert unknown.status_code == 401
     assert wrong_pw.json() == unknown.json()
 
-    # Google-only account (password_hash=None) -> same 401
     fake_db.users["g-1"] = User(
         user_id="g-1",
         user_name="googleuser",
@@ -163,7 +271,9 @@ def test_signin_success_and_generic_401(
     assert google_only.json() == unknown.json()
 
 
-def test_auth_me_and_logout(client: TestClient) -> None:
+def test_auth_me_requires_sid_and_session_logout(
+    client: TestClient, fake_db: _FakeAsyncSession
+) -> None:
     # Missing cookie -> 401
     assert client.get("/auth/me").status_code == 401
 
@@ -171,37 +281,181 @@ def test_auth_me_and_logout(client: TestClient) -> None:
     client.cookies.set("sessionId", "not-a-jwt")
     assert client.get("/auth/me").status_code == 401
 
-    # Expired cookie -> 401
-    expired = jwt.encode(
-        {
-            "sub": "user-1",
-            "iat": datetime.now(UTC) - timedelta(days=8),
-            "exp": datetime.now(UTC) - timedelta(days=1),
-        },
-        config.auth.jwt_secret,
-        algorithm=config.auth.jwt_algorithm,
-    )
-    client.cookies.set("sessionId", expired)
-    assert client.get("/auth/me").status_code == 401
-    client.cookies.clear()
-
-    # Valid signup -> /auth/me returns 200
+    # JWT without sid -> 401
     signup = client.post(
         "/auth/signup-using-password",
         json={"email": "carol@example.com", "password": "carolpassword123"},
     )
     user_id = signup.json()["id"]
+    refresh_token = _get_set_cookies(signup)["refreshToken"]["value"]
+    sid, _ = parse_refresh_token(refresh_token)
+
+    no_sid = jwt.encode(
+        {
+            "sub": user_id,
+            "iat": datetime.now(UTC),
+            "exp": datetime.now(UTC) + timedelta(minutes=10),
+        },
+        config.auth.jwt_secret,
+        algorithm=config.auth.jwt_algorithm,
+    )
+    client.cookies.clear()
+    client.cookies.set("sessionId", no_sid)
+    assert client.get("/auth/me").status_code == 401
+
+    # Valid cookie from signup -> 200
+    valid_session_id = _get_set_cookies(signup)["sessionId"]["value"]
+    client.cookies.clear()
+    client.cookies.set("sessionId", valid_session_id)
     me = client.get("/auth/me")
     assert me.status_code == 200
     assert me.json() == {"id": user_id, "email": "carol@example.com"}
 
-    # Logout -> 204 and clears cookie
-    out = client.post("/auth/logout")
+    # Logout works even with expired/missing sessionId cookie
+    client.cookies.clear()
+    out = client.post(
+        "/auth/session/logout",
+        cookies={"refreshToken": refresh_token},
+    )
     assert out.status_code == 204
-    assert "max-age=0" in out.headers["set-cookie"].lower()
+    out_cookies = _get_set_cookies(out)
+    assert out_cookies["sessionId"]["path"] == "/"
+    assert out_cookies["sessionId"]["max-age"] == "0"
+    assert out_cookies["refreshToken"]["path"] == "/api/auth/session"
+    assert out_cookies["refreshToken"]["max-age"] == "0"
+    assert fake_db.sessions[sid].revoked_at is not None
 
-    # Subsequent /auth/me without cookie -> 401
-    assert client.get("/auth/me").status_code == 401
+    # Logout with missing/invalid refreshToken still returns 204
+    assert client.post("/auth/session/logout").status_code == 204
+    assert (
+        client.post(
+            "/auth/session/logout", cookies={"refreshToken": "bad.token"}
+        ).status_code
+        == 204
+    )
+
+    # Old /auth/logout endpoint is replaced
+    assert client.post("/auth/logout").status_code == 404
+
+
+def test_refresh_rotation_grace_period_and_reuse_detection(
+    client: TestClient, fake_db: _FakeAsyncSession
+) -> None:
+    signup = client.post(
+        "/auth/signup-using-password",
+        json={"email": "eve@example.com", "password": "evepassword123"},
+    )
+    old_refresh = _get_set_cookies(signup)["refreshToken"]["value"]
+    sid, _ = parse_refresh_token(old_refresh)
+
+    # Missing or malformed -> 401
+    assert client.post("/auth/session/refresh").status_code == 401
+    assert (
+        client.post(
+            "/auth/session/refresh", cookies={"refreshToken": "invalid"}
+        ).status_code
+        == 401
+    )
+
+    # Simulate 2 days elapsed to verify expiry is NOT extended on rotation
+    original_expiry = fake_db.sessions[sid].expires_at - timedelta(days=2)
+    fake_db.sessions[sid].expires_at = original_expiry
+
+    # 1. Valid refresh -> rotates token and sets both cookies, preserving expiry
+    r1 = client.post(
+        "/auth/session/refresh", cookies={"refreshToken": old_refresh}
+    )
+    assert r1.status_code == 204
+    r1_cookies = _get_set_cookies(r1)
+    assert "sessionId" in r1_cookies
+    assert "refreshToken" in r1_cookies
+    new_refresh = r1_cookies["refreshToken"]["value"]
+    assert new_refresh != old_refresh
+    assert fake_db.sessions[sid].expires_at == original_expiry
+    assert int(r1_cookies["refreshToken"]["max-age"]) < config.auth.refresh_ttl_seconds
+
+    # 2. Previous token within grace period -> 204, sets only sessionId
+    r2 = client.post(
+        "/auth/session/refresh", cookies={"refreshToken": old_refresh}
+    )
+    assert r2.status_code == 204
+    r2_cookies = _get_set_cookies(r2)
+    assert "sessionId" in r2_cookies
+    assert "refreshToken" not in r2_cookies
+    assert fake_db.sessions[sid].revoked_at is None
+
+    # 3. Previous token outside grace period -> reuse detected, revokes session, 401
+    fake_db.sessions[sid].rotated_at = datetime.now(UTC) - timedelta(
+        seconds=config.auth.refresh_grace_period_seconds + 5
+    )
+    reused = client.post(
+        "/auth/session/refresh", cookies={"refreshToken": old_refresh}
+    )
+    assert reused.status_code == 401
+    assert fake_db.sessions[sid].revoked_at is not None
+
+    # 4. Even the latest token is now rejected because session is revoked
+    after_revoke = client.post(
+        "/auth/session/refresh", cookies={"refreshToken": new_refresh}
+    )
+    assert after_revoke.status_code == 401
+
+
+def test_refresh_rejects_expired_session(
+    client: TestClient, fake_db: _FakeAsyncSession
+) -> None:
+    signup = client.post(
+        "/auth/signup-using-password",
+        json={"email": "frank@example.com", "password": "frankpassword123"},
+    )
+    refresh_token = _get_set_cookies(signup)["refreshToken"]["value"]
+    sid, _ = parse_refresh_token(refresh_token)
+    fake_db.sessions[sid].expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    resp = client.post(
+        "/auth/session/refresh", cookies={"refreshToken": refresh_token}
+    )
+    assert resp.status_code == 401
+
+
+def test_max_sessions_evicts_lru_session(
+    client: TestClient, fake_db: _FakeAsyncSession
+) -> None:
+    client.post(
+        "/auth/signup-using-password",
+        json={"email": "lru@example.com", "password": "lrupassword123"},
+    )
+    base_time = datetime.now(UTC) - timedelta(hours=5)
+
+    # Set created_at for first session
+    first_sid = next(iter(fake_db.sessions.keys()))
+    fake_db.sessions[first_sid].created_at = base_time
+
+    # Create remaining sessions up to max_sessions
+    created_sids = [first_sid]
+    for i in range(1, config.auth.max_sessions):
+        resp = client.post(
+            "/auth/signin-using-password",
+            json={"email": "lru@example.com", "password": "lrupassword123"},
+        )
+        sid, _ = parse_refresh_token(_get_set_cookies(resp)["refreshToken"]["value"])
+        fake_db.sessions[sid].created_at = base_time + timedelta(minutes=i)
+        created_sids.append(sid)
+
+    # Refresh the oldest-created session so the second session becomes LRU
+    fake_db.sessions[created_sids[0]].rotated_at = datetime.now(UTC)
+
+    # New login should evict created_sids[1] (LRU), keeping created_sids[0]
+    overflow = client.post(
+        "/auth/signin-using-password",
+        json={"email": "lru@example.com", "password": "lrupassword123"},
+    )
+    assert overflow.status_code == 200
+    assert fake_db.sessions[created_sids[0]].revoked_at is None
+    assert fake_db.sessions[created_sids[1]].revoked_at is not None
+
+    active_count = sum(1 for s in fake_db.sessions.values() if s.revoked_at is None)
+    assert active_count == config.auth.max_sessions
 
 
 def test_google_oauth_flows(client: TestClient, fake_db: _FakeAsyncSession) -> None:
@@ -213,7 +467,7 @@ def test_google_oauth_flows(client: TestClient, fake_db: _FakeAsyncSession) -> N
     )
 
     with patch("apps.api.auth.router.get_google_client", return_value=fake_client):
-        # 1. New Google user -> creates user, sets cookie, redirects 303 to /new
+        # 1. New Google user -> creates user + session, sets both cookies, 303 to /new
         fake_client.authorize_access_token.return_value = {
             "userinfo": {
                 "sub": "google-sub-1",
@@ -225,16 +479,22 @@ def test_google_oauth_flows(client: TestClient, fake_db: _FakeAsyncSession) -> N
         resp = client.get("/auth/google")
         assert resp.status_code == 303
         assert resp.headers["location"] == "/new"
-        assert "sessionId" in resp.cookies
+        cookies = _get_set_cookies(resp)
+        assert "sessionId" in cookies
+        assert "refreshToken" in cookies
         assert len(fake_db.users) == 1
+        assert len(fake_db.sessions) == 1
 
-        # 2. Existing Google user -> signs in, redirects 303 to /new
+        # 2. Existing Google user -> signs in, creates new session, 303 to /new
         client.cookies.clear()
         resp2 = client.get("/auth/google")
         assert resp2.status_code == 303
         assert resp2.headers["location"] == "/new"
-        assert "sessionId" in resp2.cookies
+        cookies2 = _get_set_cookies(resp2)
+        assert "sessionId" in cookies2
+        assert "refreshToken" in cookies2
         assert len(fake_db.users) == 1
+        assert len(fake_db.sessions) == 2
 
         # 3. Email already taken by password user -> 303 /signup?error=account_exists
         client.cookies.clear()
@@ -256,6 +516,7 @@ def test_google_oauth_flows(client: TestClient, fake_db: _FakeAsyncSession) -> N
         assert conflict.status_code == 303
         assert conflict.headers["location"] == "/signup?error=account_exists"
         assert "sessionId" not in conflict.cookies
+        assert "refreshToken" not in conflict.cookies
 
         # 4. Unverified email -> 303 /signup?error=oauth_failed
         fake_client.authorize_access_token.return_value = {
@@ -274,3 +535,23 @@ def test_google_oauth_flows(client: TestClient, fake_db: _FakeAsyncSession) -> N
         failed = client.get("/auth/google")
         assert failed.status_code == 303
         assert failed.headers["location"] == "/signup?error=oauth_failed"
+
+
+def test_openapi_documents_all_route_responses(client: TestClient) -> None:
+    paths = client.app.openapi()["paths"]
+
+    expected = {
+        ("/auth/signup-using-password", "post"): {"201", "409", "422"},
+        ("/auth/signin-using-password", "post"): {"200", "401", "422"},
+        ("/auth/google/login", "get"): {"302", "303"},
+        ("/auth/google", "get"): {"303"},
+        ("/auth/session/refresh", "post"): {"204", "401"},
+        ("/auth/me", "get"): {"200", "401"},
+        ("/auth/session/logout", "post"): {"204"},
+    }
+
+    for (path, method), expected_codes in expected.items():
+        actual_codes = set(paths[path][method]["responses"].keys())
+        assert actual_codes == expected_codes, (
+            f"{method.upper()} {path}: expected {expected_codes}, got {actual_codes}"
+        )

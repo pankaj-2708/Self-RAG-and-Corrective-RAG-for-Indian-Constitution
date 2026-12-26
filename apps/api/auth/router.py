@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import RedirectResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,40 +17,118 @@ from apps.api.auth.exceptions import (
     EmailAlreadyExistsError,
     InvalidCredentialsError,
     OAuthFailedError,
+    UnauthorizedError,
 )
 from apps.api.auth.oauth import get_google_client
-from apps.api.auth.schemas import SigninRequest, SignupRequest, UserResponse
+from apps.api.auth.schemas import (
+    ErrorResponse,
+    SigninRequest,
+    SignupRequest,
+    UserResponse,
+)
 from apps.api.auth.security import (
+    clear_refresh_cookie,
     clear_session_cookie,
     create_access_token,
+    format_refresh_token,
+    generate_refresh_secret,
     hash_password,
+    hash_refresh_secret,
     normalize_email,
+    parse_refresh_token,
+    set_refresh_cookie,
     set_session_cookie,
     verify_password,
+    verify_token_hash,
 )
 from apps.api.config import config
 from apps.api.database.setup import get_session
+from apps.api.database.tables import Session as UserSession
 from apps.api.database.tables import User
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-def _issue_session_cookie(response: Response, user: User) -> None:
-    token = create_access_token(user.user_id)
-    set_session_cookie(response, token)
+async def _create_session_and_set_cookies(
+    session: AsyncSession,
+    response: Response,
+    user: User,
+) -> None:
+    """Lock user row, enforce max active sessions (LRU eviction), and issue cookies."""
+    now = datetime.now(UTC)
+
+    # Lock the user row so concurrent logins cannot exceed max_sessions.
+    await session.execute(
+        select(User).where(User.user_id == user.user_id).with_for_update()
+    )
+
+    active_result = await session.execute(
+        select(UserSession)
+        .where(
+            UserSession.user_id == user.user_id,
+            UserSession.revoked_at.is_(None),
+            UserSession.expires_at > now,
+        )
+        .order_by(
+            func.coalesce(UserSession.rotated_at, UserSession.created_at).asc(),
+            UserSession.created_at.asc(),
+        )
+    )
+    active_sessions = list(active_result.scalars().all())
+
+    max_sessions = config.auth.max_sessions
+    if len(active_sessions) >= max_sessions:
+        to_revoke = len(active_sessions) - max_sessions + 1
+        for old_session in active_sessions[:to_revoke]:
+            old_session.revoked_at = now
+
+    sid = uuid4()
+    secret = generate_refresh_secret()
+    new_session = UserSession(
+        id=sid,
+        user_id=user.user_id,
+        token_hash=hash_refresh_secret(secret),
+        prev_hash=None,
+        rotated_at=None,
+        created_at=now,
+        expires_at=now + timedelta(seconds=config.auth.refresh_ttl_seconds),
+        revoked_at=None,
+    )
+    session.add(new_session)
+    await session.commit()
+
+    access_token = create_access_token(user.user_id, sid)
+    refresh_token = format_refresh_token(sid, secret)
+    set_session_cookie(response, access_token)
+    set_refresh_cookie(
+        response,
+        refresh_token,
+        max_age=config.auth.refresh_ttl_seconds,
+    )
 
 
 @router.post(
     "/signup-using-password",
     status_code=status.HTTP_201_CREATED,
     response_model=UserResponse,
+    responses={
+        status.HTTP_409_CONFLICT: {
+            "model": ErrorResponse,
+            "description": "Email is already registered.",
+            "content": {
+                "application/json": {
+                    "example": {"detail": EmailAlreadyExistsError.detail}
+                }
+            },
+        },
+    },
 )
 async def signup_using_password(
     payload: SignupRequest,
     response: Response,
     session: AsyncSession = Depends(get_session),
 ) -> UserResponse:
-    """Create a new user with email and password and set the sessionId cookie."""
+    """Create a new user with email and password and issue session cookies."""
     email = normalize_email(payload.email)
     existing = await session.execute(select(User).where(User.email == email))
     if existing.scalar_one_or_none() is not None:
@@ -69,7 +148,7 @@ async def signup_using_password(
         await session.rollback()
         raise EmailAlreadyExistsError() from exc
 
-    _issue_session_cookie(response, user)
+    await _create_session_and_set_cookies(session, response, user)
     return UserResponse(id=user.user_id, email=user.email)
 
 
@@ -77,13 +156,24 @@ async def signup_using_password(
     "/signin-using-password",
     status_code=status.HTTP_200_OK,
     response_model=UserResponse,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {
+            "model": ErrorResponse,
+            "description": "Unknown email, wrong password, or Google-only account.",
+            "content": {
+                "application/json": {
+                    "example": {"detail": InvalidCredentialsError.detail}
+                }
+            },
+        },
+    },
 )
 async def signin_using_password(
     payload: SigninRequest,
     response: Response,
     session: AsyncSession = Depends(get_session),
 ) -> UserResponse:
-    """Authenticate an existing email + password user and set the sessionId cookie."""
+    """Authenticate an existing email + password user and issue session cookies."""
     email = normalize_email(payload.email)
     result = await session.execute(select(User).where(User.email == email))
     user = result.scalar_one_or_none()
@@ -95,11 +185,38 @@ async def signin_using_password(
     ):
         raise InvalidCredentialsError()
 
-    _issue_session_cookie(response, user)
+    await _create_session_and_set_cookies(session, response, user)
     return UserResponse(id=user.user_id, email=user.email)
 
 
-@router.get("/google/login")
+@router.get(
+    "/google/login",
+    status_code=status.HTTP_302_FOUND,
+    response_class=RedirectResponse,
+    responses={
+        status.HTTP_302_FOUND: {
+            "description": "Redirect to Google's OpenID Connect authorization endpoint.",
+            "headers": {
+                "Location": {
+                    "description": "Google OIDC authorization URL.",
+                    "schema": {"type": "string", "format": "uri"},
+                }
+            },
+        },
+        status.HTTP_303_SEE_OTHER: {
+            "description": (
+                "OAuth is not configured or redirecting to Google failed; "
+                "redirects to `/signup?error=oauth_failed`."
+            ),
+            "headers": {
+                "Location": {
+                    "description": "`/signup?error=oauth_failed`",
+                    "schema": {"type": "string"},
+                }
+            },
+        },
+    },
+)
 async def google_login(request: Request) -> Response:
     """Redirect the user to Google's OpenID Connect authorization endpoint."""
     client = get_google_client()
@@ -109,12 +226,32 @@ async def google_login(request: Request) -> Response:
         raise OAuthFailedError() from exc
 
 
-@router.get("/google")
+@router.get(
+    "/google",
+    status_code=status.HTTP_303_SEE_OTHER,
+    response_class=RedirectResponse,
+    responses={
+        status.HTTP_303_SEE_OTHER: {
+            "description": (
+                "Redirects to:\n"
+                "- `/new` on success (sets `sessionId` and `refreshToken` cookies).\n"
+                "- `/signup?error=account_exists` if the email belongs to an existing password account.\n"
+                "- `/signup?error=oauth_failed` if OAuth fails, is misconfigured, or email is unverified."
+            ),
+            "headers": {
+                "Location": {
+                    "description": "Target frontend route (`/new`, `/signup?error=account_exists`, or `/signup?error=oauth_failed`).",
+                    "schema": {"type": "string"},
+                }
+            },
+        },
+    },
+)
 async def google_callback(
     request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> RedirectResponse:
-    """Handle Google OIDC callback, sign in or register user, and set sessionId."""
+    """Handle Google OIDC callback, sign in or register user, and issue cookies."""
     client = get_google_client()
     try:
         token = await client.authorize_access_token(request)
@@ -160,23 +297,154 @@ async def google_callback(
             raise OAuthFailedError() from exc
 
     redirect = RedirectResponse(url="/new", status_code=status.HTTP_303_SEE_OTHER)
-    _issue_session_cookie(redirect, user)
+    await _create_session_and_set_cookies(session, redirect, user)
     return redirect
+
+
+@router.post(
+    "/session/refresh",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        status.HTTP_204_NO_CONTENT: {
+            "description": (
+                "Session refreshed. Rotates `refreshToken` and sets both cookies, "
+                "or sets only `sessionId` when within the grace period."
+            ),
+        },
+        status.HTTP_401_UNAUTHORIZED: {
+            "model": ErrorResponse,
+            "description": "Missing, malformed, expired, revoked, or reused refresh token.",
+            "content": {
+                "application/json": {
+                    "example": {"detail": UnauthorizedError.detail}
+                }
+            },
+        },
+    },
+)
+async def refresh_session(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """Rotate refresh token or serve a new access JWT within the grace period."""
+    raw_token = request.cookies.get(config.auth.refresh_cookie_name)
+    if not raw_token:
+        raise UnauthorizedError()
+
+    sid, secret = parse_refresh_token(raw_token)
+    presented_hash = hash_refresh_secret(secret)
+    now = datetime.now(UTC)
+
+    result = await session.execute(
+        select(UserSession).where(UserSession.id == sid).with_for_update()
+    )
+    db_session = result.scalar_one_or_none()
+
+    if (
+        db_session is None
+        or db_session.revoked_at is not None
+        or db_session.expires_at <= now
+    ):
+        raise UnauthorizedError()
+
+    if verify_token_hash(presented_hash, db_session.token_hash):
+        new_secret = generate_refresh_secret()
+        db_session.prev_hash = db_session.token_hash
+        db_session.token_hash = hash_refresh_secret(new_secret)
+        db_session.rotated_at = now
+        await session.commit()
+
+        response = Response(status_code=status.HTTP_204_NO_CONTENT)
+        set_session_cookie(
+            response, create_access_token(db_session.user_id, db_session.id)
+        )
+        remaining_seconds = max(0, int((db_session.expires_at - now).total_seconds()))
+        set_refresh_cookie(
+            response,
+            format_refresh_token(db_session.id, new_secret),
+            max_age=remaining_seconds,
+        )
+        return response
+
+    within_grace = (
+        db_session.prev_hash is not None
+        and db_session.rotated_at is not None
+        and verify_token_hash(presented_hash, db_session.prev_hash)
+        and (now - db_session.rotated_at)
+        <= timedelta(seconds=config.auth.refresh_grace_period_seconds)
+    )
+    if within_grace:
+        response = Response(status_code=status.HTTP_204_NO_CONTENT)
+        set_session_cookie(
+            response, create_access_token(db_session.user_id, db_session.id)
+        )
+        return response
+
+    # Reuse detected: revoke session and persist before returning 401.
+    db_session.revoked_at = now
+    await session.commit()
+    raise UnauthorizedError()
 
 
 @router.get(
     "/me",
     status_code=status.HTTP_200_OK,
     response_model=UserResponse,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {
+            "model": ErrorResponse,
+            "description": "Missing, invalid, or expired `sessionId` cookie, or user not found.",
+            "content": {
+                "application/json": {
+                    "example": {"detail": UnauthorizedError.detail}
+                }
+            },
+        },
+    },
 )
 async def auth_me(current_user: User = Depends(get_current_user)) -> UserResponse:
     """Return the authenticated user's id and email."""
     return UserResponse(id=current_user.user_id, email=current_user.email)
 
 
-@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout() -> Response:
-    """Clear the sessionId cookie."""
+@router.post(
+    "/session/logout",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        status.HTTP_204_NO_CONTENT: {
+            "description": (
+                "Revokes the session matching `refreshToken` (if valid) and clears "
+                "`sessionId` and `refreshToken` cookies. Always returns 204 even if "
+                "the cookie is missing or invalid."
+            ),
+        },
+    },
+)
+async def logout(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """Revoke the session matching refreshToken and clear both auth cookies."""
     response = Response(status_code=status.HTTP_204_NO_CONTENT)
+    raw_token = request.cookies.get(config.auth.refresh_cookie_name)
+
+    if raw_token:
+        try:
+            sid, secret = parse_refresh_token(raw_token)
+        except UnauthorizedError:
+            pass
+        else:
+            result = await session.execute(
+                select(UserSession).where(UserSession.id == sid).with_for_update()
+            )
+            db_session = result.scalar_one_or_none()
+            if db_session is not None and verify_token_hash(
+                hash_refresh_secret(secret), db_session.token_hash
+            ):
+                if db_session.revoked_at is None:
+                    db_session.revoked_at = datetime.now(UTC)
+                    await session.commit()
+
     clear_session_cookie(response)
+    clear_refresh_cookie(response)
     return response

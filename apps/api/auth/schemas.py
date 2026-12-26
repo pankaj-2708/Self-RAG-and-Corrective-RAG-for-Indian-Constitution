@@ -24,3 +24,9 @@ class UserResponse(BaseModel):
 
     id: str
     email: str
+
+
+class ErrorResponse(BaseModel):
+    """Standard error payload returned by auth exception handlers."""
+
+    detail: str

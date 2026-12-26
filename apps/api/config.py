@@ -79,7 +79,12 @@ class AuthConfig:
     password_pepper: str
     session_secret: str
     cookie_name: str = "sessionId"
-    session_ttl_seconds: int = 7 * 24 * 60 * 60
+    access_ttl_seconds: int = 10 * 60
+    refresh_ttl_seconds: int = 7 * 24 * 60 * 60
+    refresh_cookie_name: str = "refreshToken"
+    refresh_cookie_path: str = "/api/auth/session"
+    max_sessions: int = 5
+    refresh_grace_period_seconds: int = 10
     cookie_secure: bool = False
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     cookie_path: str = "/"
@@ -150,12 +155,29 @@ def _parse_bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _parse_int(value: str | None, default: int) -> int:
+    """Parse an integer environment variable."""
+    if value is None or not value.strip():
+        return default
+    return int(value.strip())
+
+
 def _load_auth_config() -> AuthConfig:
     """Load auth configuration from environment variables."""
     return AuthConfig(
         jwt_secret=os.environ["JWT_SECRET"],
         password_pepper=os.environ["PASSWORD_PEPPER"],
         session_secret=os.environ["SESSION_SECRET"],
+        access_ttl_seconds=_parse_int(
+            os.getenv("AUTH_ACCESS_TTL_SECONDS"), default=10 * 60
+        ),
+        refresh_ttl_seconds=_parse_int(
+            os.getenv("AUTH_REFRESH_TTL_SECONDS"), default=7 * 24 * 60 * 60
+        ),
+        max_sessions=_parse_int(os.getenv("AUTH_MAX_SESSIONS"), default=5),
+        refresh_grace_period_seconds=_parse_int(
+            os.getenv("AUTH_REFRESH_GRACE_PERIOD_SECONDS"), default=10
+        ),
         cookie_secure=_parse_bool(os.getenv("AUTH_COOKIE_SECURE"), default=False),
         google_client_id=os.getenv("GOOGLE_CLIENT_ID") or None,
         google_client_secret=os.getenv("GOOGLE_CLIENT_SECRET") or None,
