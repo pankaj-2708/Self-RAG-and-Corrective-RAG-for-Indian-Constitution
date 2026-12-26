@@ -60,6 +60,15 @@ class StreamingConfig:
 
 
 @dataclass(frozen=True)
+class ThreadsConfig:
+    """Pagination and title length limits for user threads."""
+
+    page_size: int = 10
+    default_title_length: int = 60
+    max_title_length: int = 100
+
+
+@dataclass(frozen=True)
 class DatabaseConfig:
     """SQLAlchemy async engine and session settings."""
 
@@ -123,6 +132,7 @@ class AppConfig:
         default_factory=PipelineDefaultsConfig
     )
     streaming: StreamingConfig = field(default_factory=StreamingConfig)
+    threads: ThreadsConfig = field(default_factory=ThreadsConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
 
 

@@ -8,6 +8,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from apps.api.auth import AuthError, auth_error_handler, auth_router
 from apps.api.config import config
 from apps.api.streaming import run_workflow
+from apps.api.threads import threads_router
 from constitution_rag.workflow import get_workflow
 
 app = FastAPI(root_path=config.server.root_path)
@@ -25,6 +26,7 @@ app.add_middleware(
     allow_headers=config.cors.allow_headers,
 )
 app.include_router(auth_router)
+app.include_router(threads_router)
 
 
 @app.get("/all_chats")
