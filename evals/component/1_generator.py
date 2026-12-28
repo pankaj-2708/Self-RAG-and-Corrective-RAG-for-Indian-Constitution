@@ -39,15 +39,6 @@ mlflow.set_tracking_uri(
 )
 mlflow.set_experiment("constitution-rag")
 
-if not os.getenv("LANGSMITH_API_KEY") or os.getenv("LANGSMITH_TRACING_V2") == "false":
-    try:
-        from phoenix.otel import register
-
-        tracer_provider = register(project_name="constitution", auto_instrument=True)
-    except ImportError:
-        pass
-
-
 vector_store_path = os.path.abspath(os.path.join(DATA_DIR, params["vector_store_name"]))
 embeddings = BedrockEmbeddings(
     model_id=params["embeddings"]["model_name"], region_name=params["models"]["region"]

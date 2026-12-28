@@ -33,14 +33,6 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-if not os.getenv("LANGSMITH_API_KEY") or os.getenv("LANGSMITH_TRACING_V2") == "false":
-    try:
-        from phoenix.otel import register
-
-        tracer_provider = register(project_name="constitution", auto_instrument=True)
-    except ImportError:
-        pass
-
 mlflow.set_tracking_uri(
     "https://dagshub.com/pankaj-2708/Self-RAG-and-Corrective-RAG-for-Indian-Constitution.mlflow"
 )

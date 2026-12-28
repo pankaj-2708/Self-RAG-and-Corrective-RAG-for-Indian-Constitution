@@ -11,7 +11,6 @@ requires-python = ">=3.12"
 dependencies = [
     "a2a-sdk>=1.1.5",
     "alembic>=1.20.1",
-    "arize-phoenix>=17.19.0",
     "awscli>=1.46.1",
     "boto3>=1.43.105",
     "faiss-cpu>=1.13.2",
@@ -31,7 +30,6 @@ dependencies = [
     "langgraph-checkpoint-sqlite>=3.0.3",
     "langsmith>=0.7.32",
     "matplotlib>=3.11.0",
-    "openinference-instrumentation-langchain>=0.1.67",
     "pandas>=3.0.2",
     "pdfplumber>=0.11.9",
     "psycopg[binary]>=3.3.10",

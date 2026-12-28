@@ -29,10 +29,6 @@ if not create_knowledge_graph:
         )
     sys.exit(0)
 
-from phoenix.otel import register
-
-tracer_provider = register(project_name="constitution", auto_instrument=True)
-
 import json
 import ast
 import warnings

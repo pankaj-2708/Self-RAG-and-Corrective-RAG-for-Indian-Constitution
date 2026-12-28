@@ -1,3 +1,4 @@
+from importlib.resources import files
 import json
 from langchain_chroma import Chroma
 from langchain_aws import BedrockEmbeddings
@@ -6,9 +7,8 @@ import os
 
 import yaml
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(SCRIPT_DIR, "..", "workflow", "config.yaml")
-with open(CONFIG_PATH, "r") as f:
+CONFIG_PATH = files("constitution_rag").joinpath("workflow", "config.yaml")
+with CONFIG_PATH.open("r", encoding="utf-8") as f:
     wf_config = yaml.safe_load(f)
 
 model_name = wf_config["embeddings"]["model_name"]
@@ -16,7 +16,7 @@ embeddings = BedrockEmbeddings(
     model_id=model_name, region_name=wf_config["models"]["region"]
 )
 
-data_dir = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "..", "data"))
+data_dir = os.getenv("DATA_DIR", "data")
 
 data = {}
 with open(os.path.join(data_dir, "articles.json"), "r") as f:
@@ -42,6 +42,8 @@ for key, value in data.items():
 vector_store = Chroma(
     embedding_function=embeddings,
     collection_name=wf_config["vector_store"]["collection_name"],
-    persist_directory=os.path.join(data_dir, "constitution_and_ipc.chroma"),
+    persist_directory=os.getenv(
+        "VECTOR_STORE_DIR", os.path.join(data_dir, "constitution_and_ipc.chroma")
+    ),
 )
 vector_store.add_documents(documents)

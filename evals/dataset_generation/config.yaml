@@ -39,6 +39,3 @@ test_set_generation:
   generate_test_set: true
   test_size: 50
 
-observability:
-  phoenix_project_name: "constitution"
-

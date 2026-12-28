@@ -1,5 +1,6 @@
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 import asyncio
+import uuid
 
 from .state import schema
 from .config import (
@@ -555,9 +556,9 @@ def memory_node(state: schema):
     generated_response = state.get("generated_response", "")
 
     if user_query:
-        messages.append(HumanMessage(content=user_query))
+        messages.append(HumanMessage(id=str(uuid.uuid4()), content=user_query))
     if generated_response:
-        messages.append(AIMessage(content=generated_response))
+        messages.append(AIMessage(id=str(uuid.uuid4()), content=generated_response))
 
     current_counter = state.get("turns_until_summary_update")
     max_turns = state.get("max_turns_before_summarisation") or 2

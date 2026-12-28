@@ -1,0 +1,2 @@
+CREATE DATABASE mydb;
+CREATE DATABASE checkpointer;

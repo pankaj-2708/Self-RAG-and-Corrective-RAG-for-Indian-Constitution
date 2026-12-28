@@ -36,14 +36,6 @@ from .edges import (
     output_guardrail_condition,
 )
 
-if not os.getenv("LANGSMITH_API_KEY") or os.getenv("LANGSMITH_TRACING_V2") == "false":
-    try:
-        from phoenix.otel import register
-
-        tracer_provider = register(project_name="constitution", auto_instrument=True)
-    except ImportError:
-        pass
-
 graph = StateGraph(state_schema=schema)
 
 graph.add_node("input_guardrail_node", input_guardrail_node)
@@ -143,15 +135,12 @@ async def get_workflow(db_uri: str | None = None):
         yield workflow, ck_ptr
 
 
-# Try compiling a checkpointer-less workflow just for drawing the mermaid graph
-_assets_dir = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "..", "assets")
-)
-if os.path.isdir(_assets_dir):
-    try:
-        _temp_workflow = graph.compile()
-        graph_png_bytes = _temp_workflow.get_graph().draw_mermaid_png()
-        with open(os.path.join(_assets_dir, "workflow_image.png"), "wb") as f:
-            f.write(graph_png_bytes)
-    except Exception as e:
-        print(f"Skipping workflow_image.png generation: {e}")
+def save_workflow_image(output_path: str = "assets/workflow_image.png") -> None:
+    """Compile the graph without a checkpointer and write its mermaid PNG."""
+    output_dir = os.path.dirname(output_path)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+    temp_workflow = graph.compile()
+    graph_png_bytes = temp_workflow.get_graph().draw_mermaid_png()
+    with open(output_path, "wb") as f:
+        f.write(graph_png_bytes)

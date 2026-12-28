@@ -20,10 +20,6 @@ if not generate_test_set:
     )
     sys.exit(0)
 
-from phoenix.otel import register
-
-tracer_provider = register(project_name="constitution", auto_instrument=True)
-
 import warnings
 from dotenv import load_dotenv
 from langchain_huggingface import HuggingFaceEmbeddings

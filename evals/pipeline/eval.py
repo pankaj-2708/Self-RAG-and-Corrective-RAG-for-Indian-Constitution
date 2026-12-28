@@ -53,14 +53,6 @@ load_dotenv()
 
 mlflow.set_experiment("constitution-rag")
 
-if not os.getenv("LANGSMITH_API_KEY") or os.getenv("LANGSMITH_TRACING_V2") == "false":
-    try:
-        from phoenix.otel import register
-
-        tracer_provider = register(project_name="constitution", auto_instrument=True)
-    except ImportError:
-        pass
-
 judge_model = AmazonBedrockModel(
     model=params["llm_model_id"],
     region=params["region"],

@@ -2,6 +2,7 @@ from langchain_chroma import Chroma
 from langchain_aws import ChatBedrockConverse, BedrockEmbeddings
 from langchain_tavily import TavilySearch
 from dotenv import load_dotenv
+from importlib.resources import files
 import os
 import yaml
 import boto3
@@ -9,8 +10,8 @@ import boto3
 load_dotenv()
 
 # ── Load config ────────────────────────────────────────────────────────────────
-_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.yaml")
-with open(_CONFIG_PATH, "r") as _f:
+_CONFIG_PATH = files("constitution_rag.workflow").joinpath("config.yaml")
+with _CONFIG_PATH.open("r", encoding="utf-8") as _f:
     _cfg = yaml.safe_load(_f)
 
 _models = _cfg["models"]
@@ -93,10 +94,7 @@ judge_model = ChatBedrockConverse(**_r1_kwargs, temperature=_models["r1_temperat
 critic_model = ChatBedrockConverse(**_r1_kwargs, temperature=_models["r1_temperature"])
 
 # ── Vector store ───────────────────────────────────────────────────────────────
-_project_root = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "..")
-)
-_vs_path = os.path.join(_project_root, _vs["persist_directory"])
+_vs_path = os.getenv("VECTOR_STORE_DIR", _vs["persist_directory"])
 vector_store = Chroma(
     collection_name=_vs["collection_name"],
     persist_directory=_vs_path,

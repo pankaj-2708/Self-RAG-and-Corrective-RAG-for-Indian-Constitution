@@ -68,11 +68,14 @@ class ThreadsConfig:
     max_title_length: int = 100
 
 
+AppEnv = Literal["development", "test", "production"]
+
+
 @dataclass(frozen=True)
 class DatabaseConfig:
     """SQLAlchemy async engine and session settings."""
 
-    echo: bool = True  # Set to False in production
+    echo: bool = False
     pool_pre_ping: bool = True
     pool_size: int = 10
     max_overflow: int = 20
@@ -114,6 +117,7 @@ class EnvConfig:
     tavily_api_key: str
     checkpointer_db_uri: str
     database_url: str
+    app_env: AppEnv = "development"
     langsmith_tracing_v2: str | None = None
     langsmith_endpoint: str | None = None
     langsmith_api_key: str | None = None
@@ -136,6 +140,18 @@ class AppConfig:
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
 
 
+def _parse_app_env(value: str | None) -> AppEnv:
+    """Parse and validate APP_ENV, defaulting to development."""
+    if not value or not value.strip():
+        return "development"
+    normalized = value.strip().lower()
+    if normalized not in {"development", "test", "production"}:
+        raise ValueError(
+            f"Invalid APP_ENV {value!r}; expected 'development', 'test', or 'production'"
+        )
+    return normalized  # type: ignore[return-value]
+
+
 def _load_env() -> EnvConfig:
     """Load environment variables from .env and validate required keys."""
     load_dotenv()
@@ -151,6 +167,7 @@ def _load_env() -> EnvConfig:
         tavily_api_key=os.environ["TAVILY_API_KEY"],
         checkpointer_db_uri=os.environ["CHECKPOINTER_DB_URI"],
         database_url=os.environ["BACKEND_DB_URI"],
+        app_env=_parse_app_env(os.getenv("APP_ENV")),
         langsmith_tracing_v2=os.getenv("LANGSMITH_TRACING_V2"),
         langsmith_endpoint=os.getenv("LANGSMITH_ENDPOINT"),
         langsmith_api_key=os.getenv("LANGSMITH_API_KEY"),
@@ -172,7 +189,7 @@ def _parse_int(value: str | None, default: int) -> int:
     return int(value.strip())
 
 
-def _load_auth_config() -> AuthConfig:
+def _load_auth_config(app_env: AppEnv) -> AuthConfig:
     """Load auth configuration from environment variables."""
     return AuthConfig(
         jwt_secret=os.environ["JWT_SECRET"],
@@ -188,7 +205,9 @@ def _load_auth_config() -> AuthConfig:
         refresh_grace_period_seconds=_parse_int(
             os.getenv("AUTH_REFRESH_GRACE_PERIOD_SECONDS"), default=10
         ),
-        cookie_secure=_parse_bool(os.getenv("AUTH_COOKIE_SECURE"), default=False),
+        cookie_secure=_parse_bool(
+            os.getenv("AUTH_COOKIE_SECURE"), default=app_env == "production"
+        ),
         google_client_id=os.getenv("GOOGLE_CLIENT_ID") or None,
         google_client_secret=os.getenv("GOOGLE_CLIENT_SECRET") or None,
         google_redirect_uri=os.getenv(
@@ -197,10 +216,31 @@ def _load_auth_config() -> AuthConfig:
     )
 
 
+def _load_database_config(app_env: AppEnv) -> DatabaseConfig:
+    """Load database configuration from environment variables."""
+    return DatabaseConfig(
+        echo=_parse_bool(os.getenv("DB_ECHO"), default=app_env == "development"),
+    )
+
+
+def _load_cors_config() -> CorsConfig:
+    """Load CORS configuration from environment variables."""
+    raw_origins = os.getenv("CORS_ALLOW_ORIGINS")
+    if raw_origins and raw_origins.strip():
+        origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+        return CorsConfig(allow_origins=origins)
+    return CorsConfig()
+
+
 def load_config() -> AppConfig:
     """Load environment variables and return an AppConfig with defaults."""
     env = _load_env()
-    return AppConfig(env=env, auth=_load_auth_config())
+    return AppConfig(
+        env=env,
+        auth=_load_auth_config(env.app_env),
+        cors=_load_cors_config(),
+        database=_load_database_config(env.app_env),
+    )
 
 
 config: AppConfig = load_config()

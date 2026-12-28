@@ -26,7 +26,7 @@ embeddings:
 
 vector_store:
   collection_name: "constitution_and_ipc"
-  # Path is relative to the project root; config.py resolves it to an absolute path
+  # Default CWD-relative path; override with the VECTOR_STORE_DIR env var
   persist_directory: "data/constitution_and_ipc.chroma"
 
 retriever:
@@ -45,6 +45,3 @@ pipeline_defaults:
   max_retry_for_answer_relevant_checking: 1
   max_turns_before_summarisation: 2
   messages_to_include: 0
-
-observability:
-  phoenix_project_name: "constitution"
