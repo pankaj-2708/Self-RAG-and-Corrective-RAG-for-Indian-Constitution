@@ -1,15 +1,9 @@
 from pydantic import BaseModel, Field
 from typing import Literal, List, Optional
-from langchain_core.output_parsers import PydanticOutputParser
 
 
 class schema_for_retrieval_decider_node(BaseModel):
     retrieval_required: Literal["retrieval", "web_search", "None"] = Field(...)
-
-
-parser_for_retrieval_decider_node = PydanticOutputParser(
-    pydantic_object=schema_for_retrieval_decider_node
-)
 
 
 class schema_for_is_relevant_node(BaseModel):
@@ -27,18 +21,8 @@ class schema_for_is_relevant_node(BaseModel):
     )
 
 
-parser_for_is_relevant_node = PydanticOutputParser(
-    pydantic_object=schema_for_is_relevant_node
-)
-
-
 class schema_for_answer_from_context_node(BaseModel):
     response: str = Field(..., description="Response for given query")
-
-
-parser_for_answer_from_context_node = PydanticOutputParser(
-    pydantic_object=schema_for_answer_from_context_node
-)
 
 
 class schema_for_check_answer_grounded_node(BaseModel):
@@ -48,18 +32,8 @@ class schema_for_check_answer_grounded_node(BaseModel):
     )
 
 
-parser_for_schema_for_check_answer_grounded_node = PydanticOutputParser(
-    pydantic_object=schema_for_check_answer_grounded_node
-)
-
-
 class schema_for_revise_answer_node(BaseModel):
     revised_response: str = Field(..., description="Response for given query")
-
-
-parser_for_revise_answer_node = PydanticOutputParser(
-    pydantic_object=schema_for_revise_answer_node
-)
 
 
 class schema_for_is_answer_relevant_node(BaseModel):
@@ -73,21 +47,11 @@ class schema_for_is_answer_relevant_node(BaseModel):
     )
 
 
-parser_for_is_answer_relevant_node = PydanticOutputParser(
-    pydantic_object=schema_for_is_answer_relevant_node
-)
-
-
 class schema_for_rewrite_answer_node(BaseModel):
     rewritten_response: str = Field(
         ...,
         description="Rewritten response that better addresses the user's query while remaining grounded in the provided contexts",
     )
-
-
-parser_for_rewrite_answer_node = PydanticOutputParser(
-    pydantic_object=schema_for_rewrite_answer_node
-)
 
 
 class RetrieverQueryItem(BaseModel):
@@ -109,18 +73,8 @@ class schema_for_retriever_query_node(BaseModel):
     )
 
 
-parser_for_retriever_query_node = PydanticOutputParser(
-    pydantic_object=schema_for_retriever_query_node
-)
-
-
 class schema_for_web_search_query_node(BaseModel):
     web_search_queries: List[str] = Field(
         ...,
         description="Optimized search queries for the web search engine. Generate at most 3 queries.",
     )
-
-
-parser_for_web_search_query_node = PydanticOutputParser(
-    pydantic_object=schema_for_web_search_query_node
-)

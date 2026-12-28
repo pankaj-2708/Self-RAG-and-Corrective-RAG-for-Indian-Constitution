@@ -5,9 +5,9 @@ models:
   # DeepSeek V3 — fast generation & structured-output tasks
   v3_model_id: "deepseek.v3.2"
 
-  # DeepSeek R1 — chain-of-thought reasoning tasks
-  # Temperature must be exactly 1 on Bedrock for R1
-  r1_model_id: "us.deepseek.r1-v1:0"
+  # Kimi K2.5 — reasoning tasks (replaces DeepSeek R1)
+  r1_model_id: "arn:aws:bedrock:us-east-1::foundation-model/moonshotai.kimi-k2.5"
+  r1_provider: "moonshotai"
   r1_temperature: 1
 
   # Per-task temperatures for V3 models

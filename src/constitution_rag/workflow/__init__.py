@@ -35,6 +35,12 @@ from .edges import (
     input_guardrail_condition,
     output_guardrail_condition,
 )
+from .observability import (
+    build_langfuse_config,
+    flush_langfuse,
+    get_langfuse_handler,
+    is_langfuse_enabled,
+)
 
 graph = StateGraph(state_schema=schema)
 
@@ -83,7 +89,7 @@ graph.add_edge("retrieve_node", "aggregate_retrieval")
 graph.add_conditional_edges(
     "aggregate_retrieval",
     fanout_relevant_node,
-    path_map=["is_relevant_node"],
+    path_map=["is_relevant_node", "aggregate_relevance"],
 )
 graph.add_edge("is_relevant_node", "aggregate_relevance")
 graph.add_conditional_edges(
@@ -132,7 +138,13 @@ async def get_workflow(db_uri: str | None = None):
             await ck_ptr.setup()
             _initialized_uris.add(db_uri)
         workflow = graph.compile(checkpointer=ck_ptr)
-        yield workflow, ck_ptr
+        langfuse_handler = get_langfuse_handler()
+        if langfuse_handler is not None:
+            workflow = workflow.with_config({"callbacks": [langfuse_handler]})
+        try:
+            yield workflow, ck_ptr
+        finally:
+            flush_langfuse()
 
 
 def save_workflow_image(output_path: str = "assets/workflow_image.png") -> None:

@@ -1,6 +1,7 @@
 #
 
 import os
+import re
 import warnings
 import logging
 import time
@@ -14,8 +15,81 @@ from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.markdown import Markdown
+from rich.live import Live
+from rich.console import Group
 
 console = Console()
+
+RESPONSE_STREAM_NODES: dict[str, str | None] = {
+    "direct_generation_node": None,
+    "answer_from_context_node": "response",
+    "revise_answer_node": "revised_response",
+    "rewrite_answer_node": "rewritten_response",
+}
+
+_SIMPLE_JSON_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _extract_chunk_text(content) -> str:
+    """Extract plain text from a streamed message chunk content."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return ""
+
+
+def _extract_partial_json_string(raw: str, field: str) -> str:
+    """Incrementally decode a JSON string field value from a partial stream."""
+    match = re.search(rf'"{re.escape(field)}"\s*:\s*"', raw)
+    if not match:
+        return ""
+
+    out: list[str] = []
+    i = match.end()
+    length = len(raw)
+
+    while i < length:
+        ch = raw[i]
+        if ch == '"':
+            break
+        if ch == "\\":
+            if i + 1 >= length:
+                break
+            nxt = raw[i + 1]
+            if nxt == "u":
+                if i + 6 > length:
+                    break
+                hex_part = raw[i + 2 : i + 6]
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                except ValueError:
+                    break
+                i += 6
+            elif nxt in _SIMPLE_JSON_ESCAPES:
+                out.append(_SIMPLE_JSON_ESCAPES[nxt])
+                i += 2
+            else:
+                out.append(nxt)
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
+
+    return "".join(out)
 
 
 async def main():
@@ -85,21 +159,90 @@ async def main():
                 }
 
             start_time = time.time()
-            with Progress(
+            active_stream_node: str | None = None
+            stream_buffer = ""
+            progress = Progress(
                 SpinnerColumn(),
                 TextColumn("[progress.description]{task.description}"),
                 console=console,
                 transient=True,
-            ) as progress:
-                task = progress.add_task("[cyan]Running workflow...", total=None)
+            )
+            task = progress.add_task("[cyan]Running workflow...", total=None)
 
-                async for chunk in workflow.astream(
+            with Live(progress, console=console, transient=True, refresh_per_second=10) as live:
+                async for mode, chunk in workflow.astream(
                     initial_state,
-                    {"configurable": {"thread_id": thread_id}},
-                    stream_mode="updates",
+                    {
+                        "configurable": {"thread_id": thread_id},
+                        "metadata": {
+                            "langfuse_session_id": thread_id,
+                            "langfuse_tags": ["cli"],
+                        },
+                    },
+                    stream_mode=["updates", "messages"],
                 ):
-                    node_name = list(chunk.keys())[0]
-                    progress.update(task, description=f"[cyan]Completed {node_name}...")
+                    if mode == "updates":
+                        if not chunk:
+                            continue
+                        for node_name, node_output in chunk.items():
+                            progress.update(
+                                task, description=f"[cyan]Completed {node_name}..."
+                            )
+                            if (
+                                isinstance(node_output, dict)
+                                and node_output.get("generated_response")
+                            ):
+                                live.update(
+                                    Group(
+                                        progress,
+                                        Panel(
+                                            Markdown(node_output["generated_response"]),
+                                            title=f"[bold magenta]AI ({node_name})[/bold magenta]",
+                                            border_style="magenta",
+                                        ),
+                                    )
+                                )
+                            if node_name == active_stream_node:
+                                active_stream_node = None
+                                stream_buffer = ""
+                    elif mode == "messages":
+                        message_chunk, metadata = chunk
+                        node_name = (metadata or {}).get("langgraph_node", "")
+                        if node_name in RESPONSE_STREAM_NODES:
+                            text = _extract_chunk_text(
+                                getattr(message_chunk, "content", "")
+                            )
+                            if not text:
+                                continue
+                            if node_name != active_stream_node:
+                                active_stream_node = node_name
+                                stream_buffer = ""
+                            stream_buffer += text
+                            json_field = RESPONSE_STREAM_NODES[node_name]
+                            display_text = (
+                                _extract_partial_json_string(stream_buffer, json_field)
+                                if json_field
+                                else stream_buffer
+                            )
+                            if display_text:
+                                progress.update(
+                                    task,
+                                    description=f"[cyan]Streaming {node_name}...",
+                                )
+                                live.update(
+                                    Group(
+                                        progress,
+                                        Panel(
+                                            Markdown(display_text),
+                                            title=f"[bold magenta]AI ({node_name} - streaming...)[/bold magenta]",
+                                            border_style="magenta",
+                                        ),
+                                    )
+                                )
+                        elif node_name:
+                            progress.update(
+                                task, description=f"[cyan]Streaming {node_name}..."
+                            )
 
             response = await workflow.aget_state(
                 config={"configurable": {"thread_id": thread_id}}

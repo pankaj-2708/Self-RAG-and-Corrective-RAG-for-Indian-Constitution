@@ -43,11 +43,12 @@ _bedrock_kwargs = dict(
     region_name=_models["region"],
 )
 
-# DeepSeek R1 (reasoning model) — temperature must be 1 on Bedrock
+# Kimi K2.5 (reasoning model, replaces DeepSeek R1)
 _r1_kwargs = dict(
     model=_models["r1_model_id"],
     api_key=AWS_BEARER_TOKEN_BEDROCK,
     region_name=_models["region"],
+    **({"provider": _models["r1_provider"]} if _models.get("r1_provider") else {}),
 )
 
 # ── Task-specific models ───────────────────────────────────────────────────────

@@ -22,16 +22,15 @@ from .config import (
     guardrail_version,
 )
 from .schemas import (
-    parser_for_retrieval_decider_node,
-    parser_for_is_relevant_node,
-    parser_for_answer_from_context_node,
-    parser_for_schema_for_check_answer_grounded_node,
-    parser_for_revise_answer_node,
-    parser_for_revise_answer_node,
-    parser_for_is_answer_relevant_node,
-    parser_for_rewrite_answer_node,
-    parser_for_retriever_query_node,
-    parser_for_web_search_query_node,
+    schema_for_retrieval_decider_node,
+    schema_for_is_relevant_node,
+    schema_for_answer_from_context_node,
+    schema_for_check_answer_grounded_node,
+    schema_for_revise_answer_node,
+    schema_for_is_answer_relevant_node,
+    schema_for_rewrite_answer_node,
+    schema_for_retriever_query_node,
+    schema_for_web_search_query_node,
 )
 from .prompts import (
     sys_prompt_for_retrieval_decider_node,
@@ -131,9 +130,30 @@ def _extract_r1_text(content) -> str:
     Falls back gracefully if content is already a plain string (other models).
     """
     if isinstance(content, list):
-        parts = [block["text"] for block in content if block.get("type") == "text"]
-        return " ".join(parts).strip()
+        parts = [
+            block["text"]
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and "text" in block
+        ]
+        return "".join(parts).strip()
     return content  # plain string — other models
+
+
+async def _invoke_structured(model, schema_cls, messages):
+    """Invoke a model with structured output while preserving token usage."""
+    result = await model.with_structured_output(
+        schema_cls, include_raw=True, method="json_schema"
+    ).ainvoke(messages)
+    raw = result.get("raw")
+    usage = getattr(raw, "usage_metadata", None) or {}
+    if result.get("parsing_error") is not None:
+        raise result["parsing_error"]
+    parsed = result.get("parsed")
+    if parsed is None:
+        raise ValueError(
+            f"Structured output returned None for {schema_cls.__name__}"
+        )
+    return parsed, usage
 
 
 async def retrieval_decider_node(state: schema):
@@ -141,13 +161,11 @@ async def retrieval_decider_node(state: schema):
         SystemMessage(content=sys_prompt_for_retrieval_decider_node),
         HumanMessage(content=f"User Query - {state['user_query']}"),
     ]
-    response = await retrieval_decider_model.ainvoke(inp)
-    usage = response.usage_metadata or {}
-    # R1 via Bedrock returns content as a list of dicts — extract only the 'text' block
-    content = _extract_r1_text(response.content)
-    res = (await parser_for_retrieval_decider_node.ainvoke(content)).retrieval_required
+    res, usage = await _invoke_structured(
+        retrieval_decider_model, schema_for_retrieval_decider_node, inp
+    )
     return {
-        "retrieval_required": res,
+        "retrieval_required": res.retrieval_required,
         "input_tokens": usage.get("input_tokens", 0),
         "output_tokens": usage.get("output_tokens", 0),
         # reset all context accumulators at the start of each turn
@@ -162,9 +180,9 @@ async def generate_retriever_query_node(state: schema):
         SystemMessage(content=sys_prompt_for_retriever_query_node),
         HumanMessage(content=f"User Query - {state['user_query']}"),
     ]
-    response = await query_gen_model.ainvoke(inp)
-    usage = response.usage_metadata or {}
-    res = await parser_for_retriever_query_node.ainvoke(response.content)
+    res, usage = await _invoke_structured(
+        query_gen_model, schema_for_retriever_query_node, inp
+    )
     # Enforce configured max queries hyperparameter
     max_queries = (
         state.get("max_retriever_queries")
@@ -280,6 +298,9 @@ def fanout_relevant_node(state: schema):
             seen.add(ctx)
             unique_contexts.append(ctx)
 
+    if not unique_contexts:
+        return "aggregate_relevance"
+
     lst = []
     for context in unique_contexts:
         lst.append(
@@ -296,11 +317,11 @@ async def is_relevant_node(inp):
     sys_prompt = SystemMessage(content=sys_prompt_for_is_relevant_node)
     hmn_prompt = f"Query - {inp['user_query']}" + f"\n Context - \n {inp['context']}"
 
-    response = await decision_model.ainvoke(
-        [sys_prompt, HumanMessage(content=hmn_prompt)]
+    res, usage = await _invoke_structured(
+        decision_model,
+        schema_for_is_relevant_node,
+        [sys_prompt, HumanMessage(content=hmn_prompt)],
     )
-    usage = response.usage_metadata or {}
-    res = await parser_for_is_relevant_node.ainvoke(response.content)
 
     out = {
         "input_tokens": usage.get("input_tokens", 0),
@@ -358,13 +379,11 @@ async def answer_from_context_node(state: schema):
     )
     inp = [sys_prompt, hmn_prompt]
 
-    response = await context_answer_model.ainvoke(inp)
-    usage = response.usage_metadata or {}
-    # R1 via Bedrock returns content as a list of dicts — extract only the 'text' block
-    content = _extract_r1_text(response.content)
-    res = (await parser_for_answer_from_context_node.ainvoke(content)).response
+    res, usage = await _invoke_structured(
+        context_answer_model, schema_for_answer_from_context_node, inp
+    )
     return {
-        "generated_response": res,
+        "generated_response": res.response,
         "input_tokens": usage.get("input_tokens", 0),
         "output_tokens": usage.get("output_tokens", 0),
     }
@@ -391,10 +410,10 @@ async def check_answer_grounded_node(state: schema):
         content=f"Answer - {state['generated_response']} \n Contexts - {context}"
     )
 
-    response = await grounding_model.ainvoke([sys_prompt, human_pr])
-    usage = response.usage_metadata or {}
-    res = await parser_for_schema_for_check_answer_grounded_node.ainvoke(
-        response.content
+    res, usage = await _invoke_structured(
+        grounding_model,
+        schema_for_check_answer_grounded_node,
+        [sys_prompt, human_pr],
     )
 
     return {
@@ -428,11 +447,11 @@ async def revise_answer_node(state: schema):
         content=f"""Query - {user_query} \n\n Generated Response - {generated_response} \n\n Contexts - {context} \n\n Evidence - {evidence}"""
     )
 
-    response = await critic_model.ainvoke([sys_prompt, human_pr])
-    usage = response.usage_metadata or {}
-    # R1 via Bedrock returns content as a list of dicts — extract only the 'text' block
-    content = _extract_r1_text(response.content)
-    revised_answer = await parser_for_revise_answer_node.ainvoke(content)
+    revised_answer, usage = await _invoke_structured(
+        critic_model,
+        schema_for_revise_answer_node,
+        [sys_prompt, human_pr],
+    )
 
     return {
         "generated_response": revised_answer.revised_response,
@@ -460,11 +479,11 @@ async def is_answer_relevant_node(state: schema):
         content=f"Query - {user_query} \n\n Generated Response - {generated_response}"
     )
 
-    response = await judge_model.ainvoke([sys_prompt, human_pr])
-    usage = response.usage_metadata or {}
-    # R1 via Bedrock returns content as a list of dicts — extract only the 'text' block
-    content = _extract_r1_text(response.content)
-    res = await parser_for_is_answer_relevant_node.ainvoke(content)
+    res, usage = await _invoke_structured(
+        judge_model,
+        schema_for_is_answer_relevant_node,
+        [sys_prompt, human_pr],
+    )
     return {
         "is_answer_relevant": res.is_relevant,
         "relevance_explanation": res.explanation,
@@ -489,11 +508,11 @@ async def rewrite_answer_node(state: schema):
         content=f"""Query - {user_query} \n\n Previous Answer - {generated_response} \n\n Contexts - {context} \n\n Relevance Explanation - {relevance_explanation}"""
     )
 
-    response = await answer_rewrite_model.ainvoke([sys_prompt, human_pr])
-    usage = response.usage_metadata or {}
-    # R1 via Bedrock returns content as a list of dicts — extract only the 'text' block
-    content = _extract_r1_text(response.content)
-    res = await parser_for_rewrite_answer_node.ainvoke(content)
+    res, usage = await _invoke_structured(
+        answer_rewrite_model,
+        schema_for_rewrite_answer_node,
+        [sys_prompt, human_pr],
+    )
     return {
         "generated_response": res.rewritten_response,
         "max_retry_for_answer_relevant_checking": state[
@@ -510,11 +529,10 @@ async def generate_web_search_query_node(state: schema):
         SystemMessage(content=sys_prompt_for_web_search_query_node),
         HumanMessage(content=f"User Query - {state['user_query']}"),
     ]
-    response = await query_gen_model.ainvoke(inp)
-    usage = response.usage_metadata or {}
-    res = (
-        await parser_for_web_search_query_node.ainvoke(response.content)
-    ).web_search_queries[:3]
+    parsed, usage = await _invoke_structured(
+        query_gen_model, schema_for_web_search_query_node, inp
+    )
+    res = parsed.web_search_queries[:3]
     return {
         "web_search_queries": res,
         "input_tokens": usage.get("input_tokens", 0),
