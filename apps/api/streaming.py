@@ -1,6 +1,78 @@
 import json
+import re
 from apps.api.config import config
 from constitution_rag.workflow import get_workflow
+
+RESPONSE_STREAM_NODES: dict[str, str | None] = {
+    "direct_generation_node": None,
+    "answer_from_context_node": "response",
+    "revise_answer_node": "revised_response",
+    "rewrite_answer_node": "rewritten_response",
+}
+
+_SIMPLE_JSON_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _extract_chunk_text(content) -> str:
+    """Extract plain text from a streamed message chunk content."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return ""
+
+
+def _extract_partial_json_string(raw: str, field: str) -> str:
+    """Incrementally decode a JSON string field value from a partial stream."""
+    match = re.search(rf'"{re.escape(field)}"\s*:\s*"', raw)
+    if not match:
+        return ""
+
+    out: list[str] = []
+    i = match.end()
+    length = len(raw)
+
+    while i < length:
+        ch = raw[i]
+        if ch == '"':
+            break
+        if ch == "\\":
+            if i + 1 >= length:
+                break
+            nxt = raw[i + 1]
+            if nxt == "u":
+                if i + 6 > length:
+                    break
+                hex_part = raw[i + 2 : i + 6]
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                except ValueError:
+                    break
+                i += 6
+            elif nxt in _SIMPLE_JSON_ESCAPES:
+                out.append(_SIMPLE_JSON_ESCAPES[nxt])
+                i += 2
+            else:
+                out.append(nxt)
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
+
+    return "".join(out)
 
 
 def _preview_text(value, limit=120):
@@ -167,15 +239,58 @@ async def run_workflow(thread_id: str, user_query: str):
             )
             initial_state = _build_initial_state(user_query, bool(existing))
 
-            async for chunk in workflow.astream(
+            active_stream_node: str | None = None
+            stream_buffer = ""
+            last_streamed_text = ""
+
+            async for mode, chunk in workflow.astream(
                 initial_state,
-                {"configurable": {"thread_id": thread_id}},
-                stream_mode="updates",
+                {
+                    "configurable": {"thread_id": thread_id},
+                    "metadata": {
+                        "langfuse_session_id": thread_id,
+                        "langfuse_tags": ["api"],
+                    },
+                },
+                stream_mode=["updates", "messages"],
             ):
-                node_name = list(chunk.keys())[0]
-                node_data = chunk[node_name]
-                details = _extract_node_details(node_name, node_data)
-                yield f"event: node_complete\ndata: {json.dumps({'node': node_name, 'details': details})}\n\n"
+                if mode == "updates":
+                    if not chunk:
+                        continue
+                    for node_name, node_data in chunk.items():
+                        details = _extract_node_details(node_name, node_data)
+                        yield f"event: node_complete\ndata: {json.dumps({'node': node_name, 'details': details})}\n\n"
+                        if node_name == active_stream_node:
+                            active_stream_node = None
+                            stream_buffer = ""
+                            last_streamed_text = ""
+                elif mode == "messages":
+                    message_chunk, metadata = chunk
+                    node_name = (metadata or {}).get("langgraph_node", "")
+                    if node_name not in RESPONSE_STREAM_NODES:
+                        continue
+                    text = _extract_chunk_text(getattr(message_chunk, "content", ""))
+                    if not text:
+                        continue
+                    if node_name != active_stream_node:
+                        active_stream_node = node_name
+                        stream_buffer = ""
+                        last_streamed_text = ""
+                    stream_buffer += text
+                    json_field = RESPONSE_STREAM_NODES[node_name]
+                    display_text = (
+                        _extract_partial_json_string(stream_buffer, json_field)
+                        if json_field
+                        else stream_buffer
+                    )
+                    if display_text and display_text != last_streamed_text:
+                        delta = (
+                            display_text[len(last_streamed_text) :]
+                            if display_text.startswith(last_streamed_text)
+                            else display_text
+                        )
+                        last_streamed_text = display_text
+                        yield f"event: token\ndata: {json.dumps({'node': node_name, 'delta': delta, 'text': display_text})}\n\n"
 
             response = await workflow.aget_state(
                 config={"configurable": {"thread_id": thread_id}}
@@ -192,5 +307,4 @@ async def run_workflow(thread_id: str, user_query: str):
             yield f"event: done\ndata: {json.dumps({'response': ai_response, 'in_tokens': in_tokens, 'out_tokens': out_tokens, 'route': route, 'contexts': contexts, 'web_searched': web_searched, 'is_grounded': is_grounded, 'is_answer_relevant': is_answer_relevant})}\n\n"
 
     except Exception as e:
-        print(e)
         yield f"event: error\ndata: {json.dumps({'message': str(e)})}\n\n"

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -13,6 +12,8 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.auth.dependencies import get_current_user
+from apps.api.auth.exceptions import UnauthorizedError
+from apps.api.auth.schemas import ErrorResponse
 from apps.api.config import config
 from apps.api.database.setup import get_session
 from apps.api.database.tables import Threads, User
@@ -24,8 +25,6 @@ from apps.api.threads.schemas import (
     ThreadSummary,
 )
 from constitution_rag.workflow import get_workflow
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["threads"])
 
@@ -80,10 +79,39 @@ def _format_messages(
     return formatted
 
 
+_UNAUTHORIZED_RESPONSE = {
+    "model": ErrorResponse,
+    "description": "Missing, invalid, or expired `sessionId` cookie, or user not found.",
+    "content": {
+        "application/json": {"example": {"detail": UnauthorizedError.detail}}
+    },
+}
+
+_NOT_FOUND_RESPONSE = {
+    "model": ErrorResponse,
+    "description": "Thread does not exist or does not belong to the authenticated user.",
+    "content": {"application/json": {"example": {"detail": "Thread not found"}}},
+}
+
+_CACHE_HEADERS_SPEC = {
+    "Cache-Control": {
+        "description": f"`{CACHE_CONTROL_HEADER}`",
+        "schema": {"type": "string"},
+    },
+    "ETag": {
+        "description": "Strong quoted SHA-256 ETag derived from `thread_id`, `updated_at`, and `title`.",
+        "schema": {"type": "string"},
+    },
+}
+
+
 @router.get(
     "/all-threads",
     status_code=status.HTTP_200_OK,
     response_model=ListThreadsResponse,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+    },
 )
 async def list_threads(
     page: int = Query(default=1, ge=1),
@@ -94,21 +122,14 @@ async def list_threads(
     page_size = config.threads.page_size
     offset = (page - 1) * page_size
 
-    try:
-        result = await session.execute(
-            select(Threads.thread_id, Threads.title)
-            .where(Threads.user_id == current_user.user_id)
-            .order_by(Threads.updated_at.desc(), Threads.thread_id.desc())
-            .offset(offset)
-            .limit(page_size + 1)
-        )
-        rows = result.all()
-    except Exception:
-        logger.exception("Failed to list threads for user %s", current_user.user_id)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Internal server error",
-        )
+    result = await session.execute(
+        select(Threads.thread_id, Threads.title)
+        .where(Threads.user_id == current_user.user_id)
+        .order_by(Threads.updated_at.desc(), Threads.thread_id.desc())
+        .offset(offset)
+        .limit(page_size + 1)
+    )
+    rows = result.all()
 
     has_more = len(rows) > page_size
     items = [
@@ -122,6 +143,21 @@ async def list_threads(
     "/threads/{thread_id}",
     status_code=status.HTTP_200_OK,
     response_model=ThreadDetailResponse,
+    responses={
+        status.HTTP_200_OK: {
+            "description": "Thread metadata and chronological user/assistant messages.",
+            "headers": _CACHE_HEADERS_SPEC,
+        },
+        status.HTTP_304_NOT_MODIFIED: {
+            "description": (
+                "The thread has not changed since the ETag supplied in `If-None-Match`. "
+                "Returns an empty body with cache headers."
+            ),
+            "headers": _CACHE_HEADERS_SPEC,
+        },
+        status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+        status.HTTP_404_NOT_FOUND: _NOT_FOUND_RESPONSE,
+    },
 )
 async def get_thread(
     thread_id: UUID,
@@ -133,22 +169,13 @@ async def get_thread(
     """Return a thread's title and chronological messages, with ETag revalidation."""
     thread_id_str = str(thread_id)
 
-    try:
-        result = await session.execute(
-            select(Threads.thread_id, Threads.title, Threads.updated_at).where(
-                Threads.thread_id == thread_id_str,
-                Threads.user_id == current_user.user_id,
-            )
+    result = await session.execute(
+        select(Threads.thread_id, Threads.title, Threads.updated_at).where(
+            Threads.thread_id == thread_id_str,
+            Threads.user_id == current_user.user_id,
         )
-        row = result.one_or_none()
-    except Exception:
-        logger.exception(
-            "Failed to query thread %s for user %s", thread_id_str, current_user.user_id
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Internal server error",
-        )
+    )
+    row = result.one_or_none()
 
     if row is None:
         raise HTTPException(
@@ -165,20 +192,11 @@ async def get_thread(
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=cache_headers)
 
-    try:
-        async with get_workflow() as (workflow, _ck_ptr):
-            state = await workflow.aget_state(
-                config={"configurable": {"thread_id": thread_id_str}}
-            )
-        raw_messages = (state.values or {}).get("messages", []) if state else []
-    except Exception:
-        logger.exception(
-            "Failed to load checkpoint state for thread %s", thread_id_str
+    async with get_workflow() as (workflow, _ck_ptr):
+        state = await workflow.aget_state(
+            config={"configurable": {"thread_id": thread_id_str}}
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Internal server error",
-        )
+    raw_messages = (state.values or {}).get("messages", []) if state else []
 
     response.headers.update(cache_headers)
     return ThreadDetailResponse(
@@ -192,6 +210,10 @@ async def get_thread(
     "/threads/{thread_id}",
     status_code=status.HTTP_200_OK,
     response_model=ThreadSummary,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+        status.HTTP_404_NOT_FOUND: _NOT_FOUND_RESPONSE,
+    },
 )
 async def rename_thread(
     thread_id: UUID,
@@ -225,14 +247,6 @@ async def rename_thread(
         raise
     except Exception:
         await session.rollback()
-        logger.exception(
-            "Failed to rename thread %s for user %s",
-            thread_id_str,
-            current_user.user_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Internal server error",
-        )
+        raise
 
     return ThreadSummary(thread_id=row.thread_id, title=row.title)

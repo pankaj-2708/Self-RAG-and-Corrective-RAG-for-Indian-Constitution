@@ -19,6 +19,7 @@ from apps.api.auth.security import create_access_token
 from apps.api.config import config
 from apps.api.database.setup import get_session
 from apps.api.database.tables import Threads, User
+from apps.api.main import internal_server_error_handler
 from apps.api.threads import threads_router
 from apps.api.threads.router import _compute_thread_etag
 
@@ -125,6 +126,7 @@ class _FakeAsyncSession:
 def _make_app(fake_session: _FakeAsyncSession) -> FastAPI:
     app = FastAPI()
     app.add_exception_handler(AuthError, auth_error_handler)
+    app.add_exception_handler(Exception, internal_server_error_handler)
     app.include_router(threads_router)
 
     async def _override_session():
@@ -268,10 +270,11 @@ class TestListThreads:
         session = _FakeAsyncSession()
         user = _seed_user(session)
         session.raise_on_threads_query = True
-        client = TestClient(_make_app(session))
+        client = TestClient(_make_app(session), raise_server_exceptions=False)
 
         resp = client.get("/all-threads", cookies=_auth_cookies(user))
         assert resp.status_code == 500
+        assert resp.json() == {"detail": "Internal server error"}
 
 
 class TestGetThreadAndCaching:
@@ -424,7 +427,7 @@ class TestGetThreadAndCaching:
         user = _seed_user(session)
         thread = _seed_thread(session, user.user_id, title="Boom")
         fake_wf, _ = _mock_workflow(error=RuntimeError("checkpointer down"))
-        client = TestClient(_make_app(session))
+        client = TestClient(_make_app(session), raise_server_exceptions=False)
 
         with patch("apps.api.threads.router.get_workflow", fake_wf):
             resp = client.get(
@@ -432,6 +435,7 @@ class TestGetThreadAndCaching:
             )
 
         assert resp.status_code == 500
+        assert resp.json() == {"detail": "Internal server error"}
 
 
 class TestRenameThread:
@@ -521,7 +525,7 @@ class TestRenameThread:
         user = _seed_user(session)
         thread = _seed_thread(session, user.user_id, title="Keep")
         session.raise_on_threads_query = True
-        client = TestClient(_make_app(session))
+        client = TestClient(_make_app(session), raise_server_exceptions=False)
 
         resp = client.patch(
             f"/threads/{thread.thread_id}",
@@ -529,4 +533,5 @@ class TestRenameThread:
             json={"title": "Updated"},
         )
         assert resp.status_code == 500
+        assert resp.json() == {"detail": "Internal server error"}
         assert session.rolled_back is True

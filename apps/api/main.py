@@ -1,18 +1,35 @@
+import logging
+
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from langchain_core.messages import messages_to_dict
+from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.middleware.sessions import SessionMiddleware
 
 from apps.api.auth import AuthError, auth_error_handler, auth_router
 from apps.api.config import config
 from apps.api.streaming import run_workflow
 from apps.api.threads import threads_router
-from constitution_rag.workflow import get_workflow
+
+logger = logging.getLogger(__name__)
+
+
+async def internal_server_error_handler(
+    request: Request, exc: Exception
+) -> JSONResponse:
+    """Log unhandled exceptions and return a consistent JSON 500 response."""
+    logger.exception(
+        "Unhandled error for %s %s", request.method, request.url.path, exc_info=exc
+    )
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": "Internal server error"},
+    )
+
 
 app = FastAPI(root_path=config.server.root_path)
 app.add_exception_handler(AuthError, auth_error_handler)
+app.add_exception_handler(Exception, internal_server_error_handler)
 app.add_middleware(
     SessionMiddleware,
     secret_key=config.auth.session_secret,
@@ -27,49 +44,6 @@ app.add_middleware(
 )
 app.include_router(auth_router)
 app.include_router(threads_router)
-
-
-@app.get("/all_chats")
-async def get_all_chats():
-    """
-    Returns all chat threads with their chat_id and formatted messages.
-    Only the latest checkpoint per thread_id is included.
-    Threads are ordered by the most recent checkpoint (newest first), so a
-    thread that was just appended to floats to the top of the list.
-    """
-    try:
-        results = []
-
-        async with get_workflow() as (workflow, ck_ptr):
-            # Pick the latest checkpoint row per thread_id, then order those
-            # by the same checkpoint_id descending. LangGraph's checkpoint_id
-            # starts with a sortable timestamp prefix, so this gives us
-            # most-recently-updated first.
-            async with ck_ptr.conn.cursor() as cursor:
-                await cursor.execute("""
-                    SELECT thread_id, MAX(checkpoint_id) AS latest_checkpoint
-                    FROM checkpoints
-                    GROUP BY thread_id
-                    ORDER BY latest_checkpoint DESC
-                    """)
-                rows = await cursor.fetchall()
-                thread_ids = [row["thread_id"] for row in rows]
-
-            for thread_id in thread_ids:
-                state = await workflow.aget_state(
-                    config={"configurable": {"thread_id": thread_id}}
-                )
-                raw_messages = state.values.get("messages", [])
-                formatted_messages = [
-                    {"role": msg["type"], "content": msg["data"].get("content", "")}
-                    for msg in messages_to_dict(raw_messages)
-                ]
-                results.append({"chat_id": thread_id, "messages": formatted_messages})
-
-        return {"status": "success", "response": results}
-    except Exception as e:
-        print(e)
-        return {"status": "failed", "error": str(e)}
 
 
 @app.get("/rag/stream")
