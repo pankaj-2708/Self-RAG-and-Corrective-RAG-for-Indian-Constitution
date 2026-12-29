@@ -3,12 +3,12 @@ import logging
 import uvicorn
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from starlette.middleware.sessions import SessionMiddleware
 
 from apps.api.auth import AuthError, auth_error_handler, auth_router
 from apps.api.config import config
-from apps.api.streaming import run_workflow
+from apps.api.stream import stream_router
 from apps.api.threads import threads_router
 
 logger = logging.getLogger(__name__)
@@ -44,19 +44,7 @@ app.add_middleware(
 )
 app.include_router(auth_router)
 app.include_router(threads_router)
-
-
-@app.get("/rag/stream")
-async def rag_stream(thread_id: str, query: str):
-    return StreamingResponse(
-        run_workflow(thread_id, query),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+app.include_router(stream_router)
 
 
 if __name__ == "__main__":

@@ -68,6 +68,16 @@ class ThreadsConfig:
     max_title_length: int = 100
 
 
+@dataclass(frozen=True)
+class UsageConfig:
+    """Usage quota window, token limits, and new-thread title length."""
+
+    window_hours: int = 5
+    input_token_limit: int = 100_000
+    output_token_limit: int = 20_000
+    thread_title_length: int = 60
+
+
 AppEnv = Literal["development", "test", "production"]
 
 
@@ -137,6 +147,7 @@ class AppConfig:
     )
     streaming: StreamingConfig = field(default_factory=StreamingConfig)
     threads: ThreadsConfig = field(default_factory=ThreadsConfig)
+    usage: UsageConfig = field(default_factory=UsageConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
 
 
@@ -232,6 +243,22 @@ def _load_cors_config() -> CorsConfig:
     return CorsConfig()
 
 
+def _load_usage_config() -> UsageConfig:
+    """Load usage quota configuration from environment variables."""
+    return UsageConfig(
+        window_hours=_parse_int(os.getenv("USAGE_WINDOW_HOURS"), default=5),
+        input_token_limit=_parse_int(
+            os.getenv("USAGE_INPUT_TOKEN_LIMIT"), default=100_000
+        ),
+        output_token_limit=_parse_int(
+            os.getenv("USAGE_OUTPUT_TOKEN_LIMIT"), default=20_000
+        ),
+        thread_title_length=_parse_int(
+            os.getenv("USAGE_THREAD_TITLE_LENGTH"), default=60
+        ),
+    )
+
+
 def load_config() -> AppConfig:
     """Load environment variables and return an AppConfig with defaults."""
     env = _load_env()
@@ -240,6 +267,7 @@ def load_config() -> AppConfig:
         auth=_load_auth_config(env.app_env),
         cors=_load_cors_config(),
         database=_load_database_config(env.app_env),
+        usage=_load_usage_config(),
     )
 
 
