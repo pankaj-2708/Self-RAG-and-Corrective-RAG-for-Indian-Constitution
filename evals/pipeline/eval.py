@@ -79,6 +79,7 @@ async def generate_test_cases():
                 "max_retry_for_groundness_checking": 1,
                 "max_retry_for_answer_relevant_checking": 1,
                 "max_retriever_queries": params.get("max_retriever_queries", 3),
+                "verify_answer": True,
             }
             t0 = time.perf_counter()
             res = await workflow.ainvoke(
@@ -152,6 +153,7 @@ evaluation_results = evaluate(
         "ContextualRelevancyMetric_threshold": params["CONTEXTUAL_RELEVANCY_THRESHOLD"],
         "Name": params["name"],
         "k": params["k"],
+        "verify_answer": True,
         "dataset_size": len(test_set),
     },
 )

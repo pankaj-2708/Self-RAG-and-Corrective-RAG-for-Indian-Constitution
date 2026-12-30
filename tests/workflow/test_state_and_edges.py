@@ -12,6 +12,7 @@ from constitution_rag.workflow.edges import (
     memory_summary_condition,
     output_guardrail_condition,
     retrieval_decider_condition,
+    verify_answer_condition,
 )
 from constitution_rag.workflow.state import (
     deduplicate_reducer,
@@ -75,6 +76,11 @@ class TestConditionalEdges:
     def test_is_relevant_condition(self) -> None:
         assert is_relevant_condition({"relevant_contexts": []}) is False  # type: ignore[typeddict-item]
         assert is_relevant_condition({"relevant_contexts": ["doc1"]}) is True  # type: ignore[typeddict-item]
+
+    def test_verify_answer_condition(self) -> None:
+        assert verify_answer_condition({}) is False  # type: ignore[typeddict-item]
+        assert verify_answer_condition({"verify_answer": False}) is False  # type: ignore[typeddict-item]
+        assert verify_answer_condition({"verify_answer": True}) is True  # type: ignore[typeddict-item]
 
     @pytest.mark.parametrize(
         ("is_grounded", "retries_left", "expected"),

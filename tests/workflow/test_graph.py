@@ -38,6 +38,7 @@ def _base_state(query: str = "What is Article 14?") -> dict:
     return {
         "user_query": query,
         "messages": [],
+        "verify_answer": True,
         "max_retriever_queries": 2,
         "max_retry_for_groundness_checking": 1,
         "max_retry_for_answer_relevant_checking": 1,
@@ -160,6 +161,63 @@ class TestWorkflowGraph:
         assert result["local_memory_summary"] == "User asked about Article 14."
         assert result["turns_until_summary_update"] == 2
         assert result["messages_to_include"] == 0
+
+    def test_retrieval_path_skips_verification_when_disabled(self) -> None:
+        wf = graph.compile()
+        state = _base_state("Explain Article 14")
+        state["verify_answer"] = False
+        # Simulate stale verification fields carried over from a previous verified turn.
+        state["is_grounded"] = "fully_supported"
+        state["is_answer_relevant"] = True
+        state["evidence"] = "old evidence"
+        state["relevance_explanation"] = "old explanation"
+
+        decider = _structured_model(
+            schema_for_retrieval_decider_node(retrieval_required="retrieval")
+        )
+        qgen = _structured_model(
+            schema_for_retriever_query_node(
+                retriever_queries=[
+                    RetrieverQueryItem(
+                        query="Article 14", doc_type="Constitution", number="14"
+                    )
+                ]
+            )
+        )
+        mock_vs = MagicMock()
+        mock_vs.asimilarity_search = AsyncMock(
+            return_value=[SimpleNamespace(page_content="Article 14: Equality before law.")]
+        )
+        rel = _structured_model(
+            schema_for_is_relevant_node(is_relevant_context=True, relevance_score=10)
+        )
+        ans = _structured_model(
+            schema_for_answer_from_context_node(
+                response="Article 14 guarantees equality before the law."
+            )
+        )
+        ground = MagicMock()
+        judge = MagicMock()
+
+        with (
+            patch.object(nodes, "_apply_guardrail", AsyncMock(side_effect=_allow_guardrail)),
+            patch.object(nodes, "retrieval_decider_model", decider),
+            patch.object(nodes, "query_gen_model", qgen),
+            patch.object(nodes, "vector_store", mock_vs),
+            patch.object(nodes, "decision_model", rel),
+            patch.object(nodes, "context_answer_model", ans),
+            patch.object(nodes, "grounding_model", ground),
+            patch.object(nodes, "judge_model", judge),
+        ):
+            result = asyncio.run(wf.ainvoke(state))
+
+        assert result["generated_response"] == "Article 14 guarantees equality before the law."
+        assert result["is_grounded"] is None
+        assert result["is_answer_relevant"] is None
+        assert result["evidence"] == ""
+        assert result["relevance_explanation"] == ""
+        ground.with_structured_output.assert_not_called()
+        judge.with_structured_output.assert_not_called()
 
     def test_irrelevant_retrieval_falls_back_to_web_search(self) -> None:
         wf = graph.compile()

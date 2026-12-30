@@ -217,7 +217,12 @@ async def _finalize_usage(
         )
 
 
-async def stream_workflow(user_id: str, thread_id: str, user_query: str):
+async def stream_workflow(
+    user_id: str,
+    thread_id: str,
+    user_query: str,
+    verify_answer: bool = False,
+):
     """Stream SSE events for one workflow turn and record token usage exactly once."""
     before_in = 0
     before_out = 0
@@ -241,7 +246,9 @@ async def stream_workflow(user_id: str, thread_id: str, user_query: str):
                     {"configurable": {"thread_id": thread_id}}
                 )
                 before_in, before_out = _extract_tokens_from_checkpoint(existing)
-                initial_state = _build_initial_state(user_query, bool(existing))
+                initial_state = _build_initial_state(
+                    user_query, bool(existing), verify_answer=verify_answer
+                )
                 started = True
 
                 active_stream_node: str | None = None
@@ -436,7 +443,12 @@ async def stream(
     await session.close()
 
     return StreamingResponse(
-        stream_workflow(user_id, thread_id_str, payload.query),
+        stream_workflow(
+            user_id,
+            thread_id_str,
+            payload.query,
+            verify_answer=payload.verify_answer,
+        ),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
     )

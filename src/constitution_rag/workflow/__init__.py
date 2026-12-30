@@ -29,6 +29,7 @@ from .nodes import (
 from .edges import (
     retrieval_decider_condition,
     is_relevant_condition,
+    verify_answer_condition,
     is_grounded_condition,
     is_answer_relevant_condition,
     memory_summary_condition,
@@ -98,7 +99,11 @@ graph.add_conditional_edges(
     {True: "answer_from_context_node", False: "generate_web_search_query_node"},
 )
 graph.add_edge("web_search_node", "answer_from_context_node")
-graph.add_edge("answer_from_context_node", "check_answer_grounded_node")
+graph.add_conditional_edges(
+    "answer_from_context_node",
+    verify_answer_condition,
+    {True: "check_answer_grounded_node", False: "output_guardrail_node"},
+)
 graph.add_conditional_edges(
     "check_answer_grounded_node",
     is_grounded_condition,

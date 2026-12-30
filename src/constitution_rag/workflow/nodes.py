@@ -231,10 +231,14 @@ async def retrieval_decider_node(state: schema):
             "retrieval_required": res.retrieval_required,
             "input_tokens": usage.get("input_tokens", 0),
             "output_tokens": usage.get("output_tokens", 0),
-            # reset all context accumulators at the start of each turn
+            # reset all context accumulators and verification fields at the start of each turn
             "retrieved_contexts": ["-1"],
             "relevant_contexts": ["-1"],
             "scored_relevant_contexts": [{"context": "-1", "score": -1}],
+            "is_grounded": None,
+            "is_answer_relevant": None,
+            "evidence": "",
+            "relevance_explanation": "",
         }
 
 
@@ -526,9 +530,9 @@ async def check_answer_grounded_node(state: schema):
 
 async def revise_answer_node(state: schema):
     with observe_node_duration("revise_answer_node"):
-        if state["max_retry_for_answer_relevant_checking"] <= 0:
+        if state["max_retry_for_groundness_checking"] <= 0:
             return {
-                # because max_retry_for_answer_relevant_checking =0 so even if answer is not relevant we are not going to modify it so there is no sense of checking here
+                # because max_retry_for_groundness_checking <= 0 so even if answer is not grounded we are not going to modify it
                 "generated_response": state["generated_response"],
                 "input_tokens": 0,
                 "output_tokens": 0,

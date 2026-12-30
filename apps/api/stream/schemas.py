@@ -12,6 +12,7 @@ class StreamRequest(BaseModel):
 
     thread_id: UUID
     query: str
+    verify_answer: bool = False
 
     @field_validator("query")
     @classmethod

@@ -47,6 +47,7 @@ class PipelineDefaultsConfig:
     max_retry_for_answer_relevant_checking: int = 1
     max_turns_before_summarisation: int = 2
     messages_to_include: int = 0
+    verify_answer: bool = False
 
 
 @dataclass(frozen=True)

@@ -181,6 +181,10 @@ class TestRetrievalNodes:
             "retrieved_contexts": ["-1"],
             "relevant_contexts": ["-1"],
             "scored_relevant_contexts": [{"context": "-1", "score": -1}],
+            "is_grounded": None,
+            "is_answer_relevant": None,
+            "evidence": "",
+            "relevance_explanation": "",
         }
 
     def test_generate_retriever_query_node_respects_max_queries(self) -> None:

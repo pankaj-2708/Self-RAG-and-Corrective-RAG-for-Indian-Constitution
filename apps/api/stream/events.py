@@ -209,7 +209,11 @@ def _extract_node_details(node_name: str, data: dict) -> dict:
             return {}
 
 
-def _build_initial_state(user_query: str, is_existing: bool) -> dict:
+def _build_initial_state(
+    user_query: str,
+    is_existing: bool,
+    verify_answer: bool | None = None,
+) -> dict:
     """Build the initial LangGraph state for a new or existing thread."""
     defaults = config.pipeline_defaults
     state = {
@@ -218,6 +222,9 @@ def _build_initial_state(user_query: str, is_existing: bool) -> dict:
         "max_retriever_queries": defaults.max_retriever_queries,
         "max_retry_for_groundness_checking": defaults.max_retry_for_groundness_checking,
         "max_retry_for_answer_relevant_checking": defaults.max_retry_for_answer_relevant_checking,
+        "verify_answer": (
+            defaults.verify_answer if verify_answer is None else verify_answer
+        ),
     }
     if not is_existing:
         state.update(

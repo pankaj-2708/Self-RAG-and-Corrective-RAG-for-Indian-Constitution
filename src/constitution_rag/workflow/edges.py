@@ -38,6 +38,12 @@ def is_relevant_condition(state: schema):
     return decision
 
 
+def verify_answer_condition(state: schema):
+    decision = bool(state.get("verify_answer"))
+    logger.info("workflow_decision", edge="verify_answer", decision=decision)
+    return decision
+
+
 def is_grounded_condition(state: schema):
     decision = (
         state["is_grounded"] == "fully_supported"

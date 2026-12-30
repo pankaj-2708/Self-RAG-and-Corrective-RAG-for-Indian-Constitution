@@ -41,9 +41,10 @@ class schema(TypedDict):
     scored_relevant_contexts: Annotated[List[dict], scored_contexts_reducer]  # Temporary buffer of {score, context} dicts before sorting.
     answer_for_query: str  # Answer string for the query.
     generated_response: str  # Latest LLM-generated (or guardrail-blocked) response for the user.
-    is_grounded: Literal["fully_supported", "not_fully_supported"]  # Whether the generated response is fully grounded in contexts.
+    verify_answer: bool  # Whether to run post-generation grounding and answer-relevance verification loops.
+    is_grounded: Optional[Literal["fully_supported", "not_fully_supported"]]  # Whether the generated response is fully grounded in contexts.
     is_supported: bool  # Boolean flag indicating whether the response is supported.
-    is_answer_relevant: bool  # Whether the generated response adequately answers the user query.
+    is_answer_relevant: Optional[bool]  # Whether the generated response adequately answers the user query.
     relevance_explanation: str  # Reason why the answer is not relevant, or status message.
     evidence: str  # Evidence explaining why an answer is unsupported (or retry status).
     k: Optional[int] = Field(default=3)  # Number of documents to retrieve per vector search query.

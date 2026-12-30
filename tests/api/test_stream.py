@@ -274,7 +274,12 @@ def _mock_workflow(
     aget_tuple_error: Exception | None = None,
     session_for_ordering: _FakeAsyncSession | None = None,
 ):
-    stats = {"connections": 0, "astream_calls": 0, "aget_tuple_calls": 0}
+    stats = {
+        "connections": 0,
+        "astream_calls": 0,
+        "aget_tuple_calls": 0,
+        "captured_states": [],
+    }
 
     class _FakeCheckpointer:
         async def aget_tuple(self, _cfg):  # type: ignore[no-untyped-def]
@@ -286,8 +291,9 @@ def _mock_workflow(
             return after_tuple
 
     class _FakeWorkflow:
-        async def astream(self, _state, _cfg, stream_mode=None):  # type: ignore[no-untyped-def]
+        async def astream(self, state, _cfg, stream_mode=None):  # type: ignore[no-untyped-def]
             stats["astream_calls"] += 1
+            stats["captured_states"].append(state)
             if session_for_ordering is not None:
                 assert session_for_ordering.closed is True
                 session_for_ordering.events_log.append("workflow_started")
@@ -732,3 +738,48 @@ class TestStreamingAndUsageRecording:
         assert _extract_tokens_from_checkpoint(None) == (0, 0)
         assert _extract_tokens_from_checkpoint(SimpleNamespace(checkpoint={})) == (0, 0)
         assert _extract_tokens_from_checkpoint(_make_checkpoint(5, 9)) == (5, 9)
+
+    @pytest.mark.parametrize(
+        ("extra_payload", "expected"),
+        [
+            ({}, False),
+            ({"verify_answer": False}, False),
+            ({"verify_answer": True}, True),
+        ],
+    )
+    def test_verify_answer_passed_to_workflow_state(
+        self, extra_payload: dict, expected: bool
+    ) -> None:
+        session = _FakeAsyncSession()
+        user = _seed_user(session)
+        thread = _seed_thread(session, user.user_id)
+
+        fake_wf, stats = _mock_workflow(
+            before_tuple=_make_checkpoint(10, 5),
+            final_state={
+                "generated_response": "Answer",
+                "input_tokens": 20,
+                "output_tokens": 10,
+            },
+        )
+        client = TestClient(_make_app(session))
+
+        with (
+            patch("apps.api.stream.router.get_workflow", fake_wf),
+            patch(
+                "apps.api.stream.router.SessionLocal",
+                lambda: _FakeSessionContext(session),
+            ),
+        ):
+            resp = client.post(
+                "/stream",
+                json={
+                    "thread_id": thread.thread_id,
+                    "query": "Article 14",
+                    **extra_payload,
+                },
+                cookies=_auth_cookies(user),
+            )
+
+        assert resp.status_code == 200
+        assert stats["captured_states"][0]["verify_answer"] is expected

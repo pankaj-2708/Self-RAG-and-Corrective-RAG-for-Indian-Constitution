@@ -145,6 +145,7 @@ async def main():
                         "max_retriever_queries": 3,
                         "max_retry_for_groundness_checking": 1,
                         "max_retry_for_answer_relevant_checking": 1,
+                        "verify_answer": True,
                     }
                 else:
                     initial_state = {
@@ -153,6 +154,7 @@ async def main():
                         "max_retriever_queries": 3,
                         "max_retry_for_groundness_checking": 1,
                         "max_retry_for_answer_relevant_checking": 1,
+                        "verify_answer": True,
                         "max_turns_before_summarisation": 2,
                         "messages_to_include": 0,
                         "input_tokens": 0,
