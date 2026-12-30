@@ -1,7 +1,8 @@
-import json
+"""Helpers for shaping LangGraph workflow state and stream chunks into SSE events."""
+
 import re
+
 from apps.api.config import config
-from constitution_rag.workflow import get_workflow
 
 RESPONSE_STREAM_NODES: dict[str, str | None] = {
     "direct_generation_node": None,
@@ -228,83 +229,3 @@ def _build_initial_state(user_query: str, is_existing: bool) -> dict:
             }
         )
     return state
-
-
-async def run_workflow(thread_id: str, user_query: str):
-    """Stream SSE events as the LangGraph RAG workflow executes."""
-    try:
-        async with get_workflow() as (workflow, ck_ptr):
-            existing = await ck_ptr.aget_tuple(
-                {"configurable": {"thread_id": thread_id}}
-            )
-            initial_state = _build_initial_state(user_query, bool(existing))
-
-            active_stream_node: str | None = None
-            stream_buffer = ""
-            last_streamed_text = ""
-
-            async for mode, chunk in workflow.astream(
-                initial_state,
-                {
-                    "configurable": {"thread_id": thread_id},
-                    "metadata": {
-                        "langfuse_session_id": thread_id,
-                        "langfuse_tags": ["api"],
-                    },
-                },
-                stream_mode=["updates", "messages"],
-            ):
-                if mode == "updates":
-                    if not chunk:
-                        continue
-                    for node_name, node_data in chunk.items():
-                        details = _extract_node_details(node_name, node_data)
-                        yield f"event: node_complete\ndata: {json.dumps({'node': node_name, 'details': details})}\n\n"
-                        if node_name == active_stream_node:
-                            active_stream_node = None
-                            stream_buffer = ""
-                            last_streamed_text = ""
-                elif mode == "messages":
-                    message_chunk, metadata = chunk
-                    node_name = (metadata or {}).get("langgraph_node", "")
-                    if node_name not in RESPONSE_STREAM_NODES:
-                        continue
-                    text = _extract_chunk_text(getattr(message_chunk, "content", ""))
-                    if not text:
-                        continue
-                    if node_name != active_stream_node:
-                        active_stream_node = node_name
-                        stream_buffer = ""
-                        last_streamed_text = ""
-                    stream_buffer += text
-                    json_field = RESPONSE_STREAM_NODES[node_name]
-                    display_text = (
-                        _extract_partial_json_string(stream_buffer, json_field)
-                        if json_field
-                        else stream_buffer
-                    )
-                    if display_text and display_text != last_streamed_text:
-                        delta = (
-                            display_text[len(last_streamed_text) :]
-                            if display_text.startswith(last_streamed_text)
-                            else display_text
-                        )
-                        last_streamed_text = display_text
-                        yield f"event: token\ndata: {json.dumps({'node': node_name, 'delta': delta, 'text': display_text})}\n\n"
-
-            response = await workflow.aget_state(
-                config={"configurable": {"thread_id": thread_id}}
-            )
-            ai_response = response.values["generated_response"]
-            in_tokens = response.values.get("input_tokens", 0)
-            out_tokens = response.values.get("output_tokens", 0)
-            route = response.values.get("retrieval_required")
-            contexts = response.values.get("relevant_contexts") or []
-            web_searched = response.values.get("web_searched", False)
-            is_grounded = response.values.get("is_grounded")
-            is_answer_relevant = response.values.get("is_answer_relevant")
-
-            yield f"event: done\ndata: {json.dumps({'response': ai_response, 'in_tokens': in_tokens, 'out_tokens': out_tokens, 'route': route, 'contexts': contexts, 'web_searched': web_searched, 'is_grounded': is_grounded, 'is_answer_relevant': is_answer_relevant})}\n\n"
-
-    except Exception as e:
-        yield f"event: error\ndata: {json.dumps({'message': str(e)})}\n\n"

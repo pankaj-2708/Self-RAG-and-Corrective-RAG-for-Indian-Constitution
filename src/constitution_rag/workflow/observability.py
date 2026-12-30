@@ -1,11 +1,11 @@
-import logging
 import os
 from typing import Any
 
+import structlog
 from langfuse import get_client
 from langfuse.langchain import CallbackHandler
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 _FALSE_VALUES = {"0", "false", "no", "off"}
 

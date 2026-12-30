@@ -619,7 +619,7 @@ class TestStreamingAndUsageRecording:
         )
 
     def test_workflow_error_emits_generic_error_logs_real_error_and_records_usage_once(
-        self, caplog: pytest.LogCaptureFixture
+        self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         session = _FakeAsyncSession()
         user = _seed_user(session)
@@ -636,7 +636,6 @@ class TestStreamingAndUsageRecording:
         client = TestClient(_make_app(session))
 
         with (
-            caplog.at_level(logging.ERROR),
             patch("apps.api.stream.router.get_workflow", fake_wf),
             patch(
                 "apps.api.stream.router.SessionLocal",
@@ -654,7 +653,8 @@ class TestStreamingAndUsageRecording:
         assert [name for name, _ in events] == ["node_complete", "error"]
         assert events[1][1] == {"message": GENERIC_STREAM_ERROR_MESSAGE}
         assert "secret bedrock credentials" not in resp.text
-        assert "secret bedrock credentials leaked" in caplog.text
+        captured = capsys.readouterr()
+        assert "secret bedrock credentials leaked" in captured.out
 
         # Used a new checkpointer connection in finally to read after totals.
         assert stats["connections"] == 2

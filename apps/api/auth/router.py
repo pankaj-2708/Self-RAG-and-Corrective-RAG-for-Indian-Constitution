@@ -45,7 +45,9 @@ from apps.api.config import config
 from apps.api.database.setup import get_session
 from apps.api.database.tables import Session as UserSession
 from apps.api.database.tables import User
+from apps.api.logging import get_logger
 
+logger = get_logger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
@@ -149,6 +151,7 @@ async def signup_using_password(
         raise EmailAlreadyExistsError() from exc
 
     await _create_session_and_set_cookies(session, response, user)
+    logger.info("user_signed_up", user_id=user.user_id)
     return UserResponse(id=user.user_id, email=user.email)
 
 
@@ -186,6 +189,7 @@ async def signin_using_password(
         raise InvalidCredentialsError()
 
     await _create_session_and_set_cookies(session, response, user)
+    logger.info("user_signed_in", user_id=user.user_id)
     return UserResponse(id=user.user_id, email=user.email)
 
 
@@ -223,6 +227,7 @@ async def google_login(request: Request) -> Response:
     try:
         return await client.authorize_redirect(request, config.auth.google_redirect_uri)
     except Exception as exc:
+        logger.exception("google_oauth_redirect_failed")
         raise OAuthFailedError() from exc
 
 
@@ -259,6 +264,7 @@ async def google_callback(
         if not userinfo:
             userinfo = await client.userinfo(token=token)
     except Exception as exc:
+        logger.exception("google_oauth_callback_failed")
         raise OAuthFailedError() from exc
 
     sub = userinfo.get("sub") if isinstance(userinfo, dict) else None
@@ -383,6 +389,11 @@ async def refresh_session(
     # Reuse detected: revoke session and persist before returning 401.
     db_session.revoked_at = now
     await session.commit()
+    logger.warning(
+        "refresh_token_reuse_detected",
+        user_id=db_session.user_id,
+        session_id=str(db_session.id),
+    )
     raise UnauthorizedError()
 
 
@@ -444,6 +455,11 @@ async def logout(
                 if db_session.revoked_at is None:
                     db_session.revoked_at = datetime.now(UTC)
                     await session.commit()
+                    logger.info(
+                        "user_logged_out",
+                        user_id=db_session.user_id,
+                        session_id=str(db_session.id),
+                    )
 
     clear_session_cookie(response)
     clear_refresh_cookie(response)

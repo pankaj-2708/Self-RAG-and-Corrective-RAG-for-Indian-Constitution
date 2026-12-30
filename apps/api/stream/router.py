@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -20,8 +19,9 @@ from apps.api.auth.schemas import ErrorResponse
 from apps.api.config import config
 from apps.api.database.setup import SessionLocal, get_session
 from apps.api.database.tables import Threads, UsageEvents, User
+from apps.api.logging import get_logger
 from apps.api.stream.schemas import StreamRequest
-from apps.api.streaming import (
+from apps.api.stream.events import (
     RESPONSE_STREAM_NODES,
     _build_initial_state,
     _extract_chunk_text,
@@ -30,7 +30,7 @@ from apps.api.streaming import (
 )
 from constitution_rag.workflow import get_workflow
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 router = APIRouter(tags=["stream"])
 
@@ -195,9 +195,9 @@ async def _finalize_usage(
             await session.commit()
     except Exception:
         logger.exception(
-            "Failed to record usage for user_id=%s thread_id=%s",
-            user_id,
-            thread_id,
+            "usage_recording_failed",
+            user_id=user_id,
+            thread_id=thread_id,
         )
 
 
@@ -292,14 +292,21 @@ async def stream_workflow(user_id: str, thread_id: str, user_query: str):
                 after_in=after_in,
                 after_out=after_out,
             )
+            logger.info(
+                "stream_completed",
+                user_id=user_id,
+                thread_id=thread_id,
+                input_tokens_delta=max(0, after_in - before_in),
+                output_tokens_delta=max(0, after_out - before_out),
+            )
 
             yield f"event: done\ndata: {json.dumps({'response': ai_response, 'in_tokens': after_in, 'out_tokens': after_out, 'route': route, 'contexts': contexts, 'web_searched': web_searched, 'is_grounded': is_grounded, 'is_answer_relevant': is_answer_relevant})}\n\n"
 
     except Exception:
         logger.exception(
-            "Streaming workflow failed for user_id=%s thread_id=%s",
-            user_id,
-            thread_id,
+            "stream_failed",
+            user_id=user_id,
+            thread_id=thread_id,
         )
         yield f"event: error\ndata: {json.dumps({'message': GENERIC_STREAM_ERROR_MESSAGE})}\n\n"
     finally:
@@ -348,6 +355,12 @@ async def stream(
         input_used > config.usage.input_token_limit
         or output_used > config.usage.output_token_limit
     ):
+        logger.warning(
+            "rate_limit_exceeded",
+            user_id=user_id,
+            input_used=input_used,
+            output_used=output_used,
+        )
         await session.close()
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,

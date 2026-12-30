@@ -17,6 +17,7 @@ from apps.api.auth.schemas import ErrorResponse
 from apps.api.config import config
 from apps.api.database.setup import get_session
 from apps.api.database.tables import Threads, User
+from apps.api.logging import get_logger
 from apps.api.threads.schemas import (
     ListThreadsResponse,
     RenameThreadRequest,
@@ -26,6 +27,7 @@ from apps.api.threads.schemas import (
 )
 from constitution_rag.workflow import get_workflow
 
+logger = get_logger(__name__)
 router = APIRouter(tags=["threads"])
 
 CACHE_CONTROL_HEADER = "private, no-cache"
@@ -247,6 +249,11 @@ async def rename_thread(
         raise
     except Exception:
         await session.rollback()
+        logger.exception(
+            "thread_rename_failed",
+            user_id=current_user.user_id,
+            thread_id=thread_id_str,
+        )
         raise
 
     return ThreadSummary(thread_id=row.thread_id, title=row.title)

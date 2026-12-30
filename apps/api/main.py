@@ -1,5 +1,7 @@
-import logging
+import time
+from uuid import uuid4
 
+import structlog
 import uvicorn
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,10 +10,12 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from apps.api.auth import AuthError, auth_error_handler, auth_router
 from apps.api.config import config
+from apps.api.logging import configure_logging, get_logger
 from apps.api.stream import stream_router
 from apps.api.threads import threads_router
 
-logger = logging.getLogger(__name__)
+configure_logging(env=config.env.app_env)
+logger = get_logger(__name__)
 
 
 async def internal_server_error_handler(
@@ -19,7 +23,10 @@ async def internal_server_error_handler(
 ) -> JSONResponse:
     """Log unhandled exceptions and return a consistent JSON 500 response."""
     logger.exception(
-        "Unhandled error for %s %s", request.method, request.url.path, exc_info=exc
+        "unhandled_exception",
+        method=request.method,
+        path=request.url.path,
+        exc_info=exc,
     )
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -28,6 +35,34 @@ async def internal_server_error_handler(
 
 
 app = FastAPI(root_path=config.server.root_path)
+
+
+@app.middleware("http")
+async def request_logging_middleware(request: Request, call_next):
+    structlog.contextvars.clear_contextvars()
+    request_id = request.headers.get("x-request-id") or str(uuid4())
+    structlog.contextvars.bind_contextvars(
+        request_id=request_id,
+        method=request.method,
+        path=request.url.path,
+    )
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        logger.exception("request_failed", duration_ms=duration_ms)
+        raise
+    duration_ms = round((time.perf_counter() - start) * 1000, 2)
+    logger.info(
+        "request_completed",
+        status_code=response.status_code,
+        duration_ms=duration_ms,
+    )
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
 app.add_exception_handler(AuthError, auth_error_handler)
 app.add_exception_handler(Exception, internal_server_error_handler)
 app.add_middleware(

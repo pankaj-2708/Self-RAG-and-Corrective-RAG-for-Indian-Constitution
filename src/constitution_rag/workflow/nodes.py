@@ -2,6 +2,8 @@ from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 import asyncio
 import uuid
 
+import structlog
+
 from .state import schema
 from .config import (
     decision_model,
@@ -53,6 +55,8 @@ GUARDRAIL_BLOCKED_MESSAGE = (
 )
 GUARDRAIL_PROVIDER_BLOCK_MESSAGE = "Sorry, the model cannot answer this question."
 
+logger = structlog.get_logger(__name__)
+
 
 async def _apply_guardrail(text: str, source: str) -> dict:
     """Run Bedrock Guardrails without blocking the async event loop."""
@@ -74,6 +78,7 @@ async def input_guardrail_node(state: schema):
         modified_text == GUARDRAIL_PROVIDER_BLOCK_MESSAGE or not modified_text
     )
     if blocked:
+        logger.warning("input_guardrail_decision", action="blocked")
         return {
             "message": GUARDRAIL_BLOCKED_MESSAGE,
             "generated_response": GUARDRAIL_BLOCKED_MESSAGE,
@@ -81,6 +86,7 @@ async def input_guardrail_node(state: schema):
             "input_guardrail_blocked": True,
         }
     if intervened:
+        logger.warning("input_guardrail_decision", action="intervened")
         return {
             "user_query": modified_text,
             "input_guardrail_intervened": True,
@@ -101,6 +107,7 @@ async def output_guardrail_node(state: schema):
         modified_text == GUARDRAIL_PROVIDER_BLOCK_MESSAGE or not modified_text
     )
     if blocked:
+        logger.warning("output_guardrail_decision", action="blocked")
         return {
             "message": GUARDRAIL_BLOCKED_MESSAGE,
             "generated_response": GUARDRAIL_BLOCKED_MESSAGE,
@@ -108,6 +115,7 @@ async def output_guardrail_node(state: schema):
             "output_guardrail_blocked": True,
         }
     if intervened:
+        logger.warning("output_guardrail_decision", action="intervened")
         return {
             "generated_response": modified_text,
             "output_guardrail_intervened": True,
@@ -147,9 +155,18 @@ async def _invoke_structured(model, schema_cls, messages):
     raw = result.get("raw")
     usage = getattr(raw, "usage_metadata", None) or {}
     if result.get("parsing_error") is not None:
+        logger.error(
+            "structured_output_parsing_failed",
+            schema=schema_cls.__name__,
+            error=str(result["parsing_error"]),
+        )
         raise result["parsing_error"]
     parsed = result.get("parsed")
     if parsed is None:
+        logger.error(
+            "structured_output_none",
+            schema=schema_cls.__name__,
+        )
         raise ValueError(
             f"Structured output returned None for {schema_cls.__name__}"
         )
@@ -549,8 +566,8 @@ async def web_search_node(state: schema):
         try:
             x = await tavily_tool.ainvoke(query)
             return x.get("results", [])
-        except Exception as e:
-            print(f"Error querying Tavily for '{query}': {e}")
+        except Exception:
+            logger.exception("tavily_search_failed", query=query)
             return []
 
     import asyncio

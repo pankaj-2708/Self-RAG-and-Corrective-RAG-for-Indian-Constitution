@@ -5,6 +5,10 @@ from __future__ import annotations
 from fastapi import Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
+from apps.api.logging import get_logger
+
+logger = get_logger(__name__)
+
 
 class AuthError(Exception):
     """Base authentication error converted by a single FastAPI exception handler."""
@@ -65,8 +69,15 @@ class AccountExistsOAuthError(AuthError):
     redirect_url = "/signup?error=account_exists"
 
 
-async def auth_error_handler(_request: Request, exc: AuthError) -> Response:
+async def auth_error_handler(request: Request, exc: AuthError) -> Response:
     """Convert AuthError subclasses into JSON or 303 redirect responses."""
+    logger.warning(
+        "auth_error",
+        error=type(exc).__name__,
+        status_code=exc.status_code,
+        detail=exc.detail,
+        path=request.url.path,
+    )
     if exc.redirect_url is not None:
         return RedirectResponse(url=exc.redirect_url, status_code=exc.status_code)
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
