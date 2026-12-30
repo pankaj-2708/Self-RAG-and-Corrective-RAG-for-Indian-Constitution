@@ -46,11 +46,13 @@ from apps.api.database.setup import get_session
 from apps.api.database.tables import Session as UserSession
 from apps.api.database.tables import User
 from apps.api.logging import get_logger
+from apps.api.telemetry import set_span_attributes, traced
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
+@traced("auth.create_session")
 async def _create_session_and_set_cookies(
     session: AsyncSession,
     response: Response,
@@ -79,10 +81,13 @@ async def _create_session_and_set_cookies(
     active_sessions = list(active_result.scalars().all())
 
     max_sessions = config.auth.max_sessions
+    evicted = 0
     if len(active_sessions) >= max_sessions:
         to_revoke = len(active_sessions) - max_sessions + 1
         for old_session in active_sessions[:to_revoke]:
             old_session.revoked_at = now
+        evicted = to_revoke
+    set_span_attributes(**{"app.user_id": user.user_id, "auth.sessions_evicted": evicted})
 
     sid = uuid4()
     secret = generate_refresh_secret()

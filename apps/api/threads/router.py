@@ -8,6 +8,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from opentelemetry import trace
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +19,7 @@ from apps.api.config import config
 from apps.api.database.setup import get_session
 from apps.api.database.tables import Threads, User
 from apps.api.logging import get_logger
+from apps.api.telemetry import set_span_attributes
 from apps.api.threads.schemas import (
     ListThreadsResponse,
     RenameThreadRequest,
@@ -28,6 +30,7 @@ from apps.api.threads.schemas import (
 from constitution_rag.workflow import get_workflow
 
 logger = get_logger(__name__)
+tracer = trace.get_tracer(__name__)
 router = APIRouter(tags=["threads"])
 
 CACHE_CONTROL_HEADER = "private, no-cache"
@@ -170,6 +173,7 @@ async def get_thread(
 ) -> ThreadDetailResponse | Response:
     """Return a thread's title and chronological messages, with ETag revalidation."""
     thread_id_str = str(thread_id)
+    set_span_attributes(**{"app.thread_id": thread_id_str})
 
     result = await session.execute(
         select(Threads.thread_id, Threads.title, Threads.updated_at).where(
@@ -192,12 +196,18 @@ async def get_thread(
     }
 
     if _etag_matches(request.headers.get("if-none-match"), etag):
+        set_span_attributes(**{"http.cache_hit": True})
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=cache_headers)
 
-    async with get_workflow() as (workflow, _ck_ptr):
-        state = await workflow.aget_state(
-            config={"configurable": {"thread_id": thread_id_str}}
-        )
+    set_span_attributes(**{"http.cache_hit": False})
+    with tracer.start_as_current_span(
+        "threads.load_checkpoint",
+        attributes={"app.thread_id": thread_id_str},
+    ):
+        async with get_workflow() as (workflow, _ck_ptr):
+            state = await workflow.aget_state(
+                config={"configurable": {"thread_id": thread_id_str}}
+            )
     raw_messages = (state.values or {}).get("messages", []) if state else []
 
     response.headers.update(cache_headers)
@@ -225,6 +235,7 @@ async def rename_thread(
 ) -> ThreadSummary:
     """Rename an owned thread without modifying updated_at."""
     thread_id_str = str(thread_id)
+    set_span_attributes(**{"app.thread_id": thread_id_str})
 
     try:
         stmt = (

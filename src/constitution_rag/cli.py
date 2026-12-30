@@ -7,7 +7,7 @@ import logging
 import time
 
 import asyncio
-from constitution_rag.workflow import get_workflow
+from constitution_rag.workflow import flush_langfuse, get_workflow
 import argparse
 import uuid
 from rich.console import Console
@@ -110,156 +110,165 @@ async def main():
         )
     )
 
-    async with get_workflow() as (workflow, ck_ptr):
-        while True:
-            console.print(
-                Panel(
-                    f"Thread ID: [cyan]{thread_id}[/cyan]",
-                    expand=False,
-                    border_style="dim",
-                )
-            )
-            human = Prompt.ask("[bold green]Human[/bold green]")
-            if human.lower() == "exit":
-                console.print("[bold red]Exiting...[/bold red]")
-                break
-            elif human.lower() == "/new":
-                thread_id = str(uuid.uuid4())
+    try:
+        async with get_workflow() as (workflow, ck_ptr):
+            while True:
                 console.print(
-                    Panel.fit(
-                        f"[bold yellow]Started a new session with thread ID:[/bold yellow] [cyan]{thread_id}[/cyan]",
-                        border_style="yellow",
+                    Panel(
+                        f"Thread ID: [cyan]{thread_id}[/cyan]",
+                        expand=False,
+                        border_style="dim",
                     )
                 )
-                continue
+                human = Prompt.ask("[bold green]Human[/bold green]")
+                if human.lower() == "exit":
+                    console.print("[bold red]Exiting...[/bold red]")
+                    break
+                elif human.lower() == "/new":
+                    thread_id = str(uuid.uuid4())
+                    console.print(
+                        Panel.fit(
+                            f"[bold yellow]Started a new session with thread ID:[/bold yellow] [cyan]{thread_id}[/cyan]",
+                            border_style="yellow",
+                        )
+                    )
+                    continue
 
-            existing = await ck_ptr.aget_tuple(
-                {"configurable": {"thread_id": thread_id}}
-            )
-            if existing:
-                # if conv already exists
-                initial_state = {
-                    "user_query": human,
-                    "k": 2,
-                    "max_retriever_queries": 3,
-                    "max_retry_for_groundness_checking": 1,
-                    "max_retry_for_answer_relevant_checking": 1,
-                }
-            else:
-                initial_state = {
-                    "user_query": human,
-                    "k": 2,
-                    "max_retriever_queries": 3,
-                    "max_retry_for_groundness_checking": 1,
-                    "max_retry_for_answer_relevant_checking": 1,
-                    "max_turns_before_summarisation": 2,
-                    "messages_to_include": 0,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                }
-
-            start_time = time.time()
-            active_stream_node: str | None = None
-            stream_buffer = ""
-            progress = Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                console=console,
-                transient=True,
-            )
-            task = progress.add_task("[cyan]Running workflow...", total=None)
-
-            with Live(progress, console=console, transient=True, refresh_per_second=10) as live:
-                async for mode, chunk in workflow.astream(
-                    initial_state,
-                    {
-                        "configurable": {"thread_id": thread_id},
-                        "metadata": {
-                            "langfuse_session_id": thread_id,
-                            "langfuse_tags": ["cli"],
-                        },
-                    },
-                    stream_mode=["updates", "messages"],
-                ):
-                    if mode == "updates":
-                        if not chunk:
-                            continue
-                        for node_name, node_output in chunk.items():
-                            progress.update(
-                                task, description=f"[cyan]Completed {node_name}..."
-                            )
-                            if (
-                                isinstance(node_output, dict)
-                                and node_output.get("generated_response")
-                            ):
-                                live.update(
-                                    Group(
-                                        progress,
-                                        Panel(
-                                            Markdown(node_output["generated_response"]),
-                                            title=f"[bold magenta]AI ({node_name})[/bold magenta]",
-                                            border_style="magenta",
-                                        ),
-                                    )
-                                )
-                            if node_name == active_stream_node:
-                                active_stream_node = None
-                                stream_buffer = ""
-                    elif mode == "messages":
-                        message_chunk, metadata = chunk
-                        node_name = (metadata or {}).get("langgraph_node", "")
-                        if node_name in RESPONSE_STREAM_NODES:
-                            text = _extract_chunk_text(
-                                getattr(message_chunk, "content", "")
-                            )
-                            if not text:
-                                continue
-                            if node_name != active_stream_node:
-                                active_stream_node = node_name
-                                stream_buffer = ""
-                            stream_buffer += text
-                            json_field = RESPONSE_STREAM_NODES[node_name]
-                            display_text = (
-                                _extract_partial_json_string(stream_buffer, json_field)
-                                if json_field
-                                else stream_buffer
-                            )
-                            if display_text:
-                                progress.update(
-                                    task,
-                                    description=f"[cyan]Streaming {node_name}...",
-                                )
-                                live.update(
-                                    Group(
-                                        progress,
-                                        Panel(
-                                            Markdown(display_text),
-                                            title=f"[bold magenta]AI ({node_name} - streaming...)[/bold magenta]",
-                                            border_style="magenta",
-                                        ),
-                                    )
-                                )
-                        elif node_name:
-                            progress.update(
-                                task, description=f"[cyan]Streaming {node_name}..."
-                            )
-
-            response = await workflow.aget_state(
-                config={"configurable": {"thread_id": thread_id}}
-            )
-            elapsed_time = time.time() - start_time
-            ai_response = response.values["generated_response"]
-            in_tokens = response.values.get("input_tokens", 0)
-            out_tokens = response.values.get("output_tokens", 0)
-
-            console.print(
-                Panel(
-                    Markdown(ai_response),
-                    title="[bold magenta]AI[/bold magenta]",
-                    subtitle=f"[dim]Time taken: {elapsed_time:.2f}s | Input Tokens: {in_tokens} | Output Tokens: {out_tokens}[/dim]",
-                    border_style="magenta",
+                existing = await ck_ptr.aget_tuple(
+                    {"configurable": {"thread_id": thread_id}}
                 )
-            )
+                if existing:
+                    # if conv already exists
+                    initial_state = {
+                        "user_query": human,
+                        "k": 2,
+                        "max_retriever_queries": 3,
+                        "max_retry_for_groundness_checking": 1,
+                        "max_retry_for_answer_relevant_checking": 1,
+                    }
+                else:
+                    initial_state = {
+                        "user_query": human,
+                        "k": 2,
+                        "max_retriever_queries": 3,
+                        "max_retry_for_groundness_checking": 1,
+                        "max_retry_for_answer_relevant_checking": 1,
+                        "max_turns_before_summarisation": 2,
+                        "messages_to_include": 0,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                    }
+
+                start_time = time.time()
+                active_stream_node: str | None = None
+                stream_buffer = ""
+                progress = Progress(
+                    SpinnerColumn(),
+                    TextColumn("[progress.description]{task.description}"),
+                    console=console,
+                    transient=True,
+                )
+                task = progress.add_task("[cyan]Running workflow...", total=None)
+
+                with Live(
+                    progress, console=console, transient=True, refresh_per_second=10
+                ) as live:
+                    async for mode, chunk in workflow.astream(
+                        initial_state,
+                        {
+                            "configurable": {"thread_id": thread_id},
+                            "metadata": {
+                                "langfuse_session_id": thread_id,
+                                "langfuse_tags": ["cli"],
+                            },
+                        },
+                        stream_mode=["updates", "messages"],
+                    ):
+                        if mode == "updates":
+                            if not chunk:
+                                continue
+                            for node_name, node_output in chunk.items():
+                                progress.update(
+                                    task, description=f"[cyan]Completed {node_name}..."
+                                )
+                                if (
+                                    isinstance(node_output, dict)
+                                    and node_output.get("generated_response")
+                                ):
+                                    live.update(
+                                        Group(
+                                            progress,
+                                            Panel(
+                                                Markdown(
+                                                    node_output["generated_response"]
+                                                ),
+                                                title=f"[bold magenta]AI ({node_name})[/bold magenta]",
+                                                border_style="magenta",
+                                            ),
+                                        )
+                                    )
+                                if node_name == active_stream_node:
+                                    active_stream_node = None
+                                    stream_buffer = ""
+                        elif mode == "messages":
+                            message_chunk, metadata = chunk
+                            node_name = (metadata or {}).get("langgraph_node", "")
+                            if node_name in RESPONSE_STREAM_NODES:
+                                text = _extract_chunk_text(
+                                    getattr(message_chunk, "content", "")
+                                )
+                                if not text:
+                                    continue
+                                if node_name != active_stream_node:
+                                    active_stream_node = node_name
+                                    stream_buffer = ""
+                                stream_buffer += text
+                                json_field = RESPONSE_STREAM_NODES[node_name]
+                                display_text = (
+                                    _extract_partial_json_string(
+                                        stream_buffer, json_field
+                                    )
+                                    if json_field
+                                    else stream_buffer
+                                )
+                                if display_text:
+                                    progress.update(
+                                        task,
+                                        description=f"[cyan]Streaming {node_name}...",
+                                    )
+                                    live.update(
+                                        Group(
+                                            progress,
+                                            Panel(
+                                                Markdown(display_text),
+                                                title=f"[bold magenta]AI ({node_name} - streaming...)[/bold magenta]",
+                                                border_style="magenta",
+                                            ),
+                                        )
+                                    )
+                            elif node_name:
+                                progress.update(
+                                    task, description=f"[cyan]Streaming {node_name}..."
+                                )
+
+                response = await workflow.aget_state(
+                    config={"configurable": {"thread_id": thread_id}}
+                )
+                elapsed_time = time.time() - start_time
+                ai_response = response.values["generated_response"]
+                in_tokens = response.values.get("input_tokens", 0)
+                out_tokens = response.values.get("output_tokens", 0)
+
+                console.print(
+                    Panel(
+                        Markdown(ai_response),
+                        title="[bold magenta]AI[/bold magenta]",
+                        subtitle=f"[dim]Time taken: {elapsed_time:.2f}s | Input Tokens: {in_tokens} | Output Tokens: {out_tokens}[/dim]",
+                        border_style="magenta",
+                    )
+                )
+    finally:
+        flush_langfuse()
 
 
 def run():

@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
+from opentelemetry import trace
+from opentelemetry.trace import StatusCode
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,6 +31,7 @@ from apps.api.metrics import (
     USAGE_RECORDING_ERRORS_TOTAL,
 )
 from apps.api.stream.schemas import StreamRequest
+from apps.api.telemetry import traced
 from apps.api.stream.events import (
     RESPONSE_STREAM_NODES,
     _build_initial_state,
@@ -36,9 +39,10 @@ from apps.api.stream.events import (
     _extract_node_details,
     _extract_partial_json_string,
 )
-from constitution_rag.workflow import get_workflow
+from constitution_rag.workflow import build_langfuse_config, get_workflow
 
 logger = get_logger(__name__)
+tracer = trace.get_tracer(__name__)
 
 router = APIRouter(tags=["stream"])
 
@@ -92,6 +96,7 @@ async def _checkpoint_exists(thread_id: str) -> bool:
         return existing is not None
 
 
+@traced("stream.check_quota")
 async def _get_window_usage(
     session: AsyncSession,
     user_id: str,
@@ -115,6 +120,7 @@ async def _get_window_usage(
     return int(row.input_used), int(row.output_used)
 
 
+@traced("stream.ensure_ownership")
 async def _ensure_thread_ownership(
     session: AsyncSession,
     user_id: str,
@@ -165,6 +171,7 @@ async def _ensure_thread_ownership(
         )
 
 
+@traced("stream.finalize_usage")
 async def _finalize_usage(
     user_id: str,
     thread_id: str,
@@ -221,131 +228,154 @@ async def stream_workflow(user_id: str, thread_id: str, user_query: str):
     outcome = "client_disconnect"
     SSE_ACTIVE_STREAMS.inc()
 
-    try:
-        async with get_workflow() as (workflow, ck_ptr):
-            existing = await ck_ptr.aget_tuple(
-                {"configurable": {"thread_id": thread_id}}
-            )
-            before_in, before_out = _extract_tokens_from_checkpoint(existing)
-            initial_state = _build_initial_state(user_query, bool(existing))
-            started = True
+    with tracer.start_as_current_span(
+        "stream.workflow",
+        attributes={
+            "app.user_id": user_id,
+            "app.thread_id": thread_id,
+        },
+    ) as span:
+        try:
+            async with get_workflow() as (workflow, ck_ptr):
+                existing = await ck_ptr.aget_tuple(
+                    {"configurable": {"thread_id": thread_id}}
+                )
+                before_in, before_out = _extract_tokens_from_checkpoint(existing)
+                initial_state = _build_initial_state(user_query, bool(existing))
+                started = True
 
-            active_stream_node: str | None = None
-            stream_buffer = ""
-            last_streamed_text = ""
+                active_stream_node: str | None = None
+                stream_buffer = ""
+                last_streamed_text = ""
 
-            async for mode, chunk in workflow.astream(
-                initial_state,
-                {
-                    "configurable": {"thread_id": thread_id},
-                    "metadata": {
-                        "langfuse_session_id": thread_id,
-                        "langfuse_tags": ["api"],
-                    },
-                },
-                stream_mode=["updates", "messages"],
-            ):
-                if mode == "updates":
-                    if not chunk:
-                        continue
-                    for node_name, node_data in chunk.items():
-                        details = _extract_node_details(node_name, node_data)
-                        yield f"event: node_complete\ndata: {json.dumps({'node': node_name, 'details': details})}\n\n"
-                        if node_name == active_stream_node:
-                            active_stream_node = None
+                run_config = build_langfuse_config(
+                    thread_id,
+                    user_id=user_id,
+                    tags=["api"],
+                )
+                async for mode, chunk in workflow.astream(
+                    initial_state,
+                    run_config,
+                    stream_mode=["updates", "messages"],
+                ):
+                    if mode == "updates":
+                        if not chunk:
+                            continue
+                        for node_name, node_data in chunk.items():
+                            details = _extract_node_details(node_name, node_data)
+                            yield f"event: node_complete\ndata: {json.dumps({'node': node_name, 'details': details})}\n\n"
+                            if node_name == active_stream_node:
+                                active_stream_node = None
+                                stream_buffer = ""
+                                last_streamed_text = ""
+                    elif mode == "messages":
+                        message_chunk, metadata = chunk
+                        node_name = (metadata or {}).get("langgraph_node", "")
+                        if node_name not in RESPONSE_STREAM_NODES:
+                            continue
+                        text = _extract_chunk_text(
+                            getattr(message_chunk, "content", "")
+                        )
+                        if not text:
+                            continue
+                        if node_name != active_stream_node:
+                            active_stream_node = node_name
                             stream_buffer = ""
                             last_streamed_text = ""
-                elif mode == "messages":
-                    message_chunk, metadata = chunk
-                    node_name = (metadata or {}).get("langgraph_node", "")
-                    if node_name not in RESPONSE_STREAM_NODES:
-                        continue
-                    text = _extract_chunk_text(getattr(message_chunk, "content", ""))
-                    if not text:
-                        continue
-                    if node_name != active_stream_node:
-                        active_stream_node = node_name
-                        stream_buffer = ""
-                        last_streamed_text = ""
-                    stream_buffer += text
-                    json_field = RESPONSE_STREAM_NODES[node_name]
-                    display_text = (
-                        _extract_partial_json_string(stream_buffer, json_field)
-                        if json_field
-                        else stream_buffer
-                    )
-                    if display_text and display_text != last_streamed_text:
-                        delta = (
-                            display_text[len(last_streamed_text) :]
-                            if display_text.startswith(last_streamed_text)
-                            else display_text
+                        stream_buffer += text
+                        json_field = RESPONSE_STREAM_NODES[node_name]
+                        display_text = (
+                            _extract_partial_json_string(stream_buffer, json_field)
+                            if json_field
+                            else stream_buffer
                         )
-                        last_streamed_text = display_text
-                        if not first_token_seen:
-                            first_token_seen = True
-                            SSE_TTFT_SECONDS.observe(time.perf_counter() - stream_start)
-                        yield f"event: token\ndata: {json.dumps({'node': node_name, 'delta': delta, 'text': display_text})}\n\n"
+                        if display_text and display_text != last_streamed_text:
+                            delta = (
+                                display_text[len(last_streamed_text) :]
+                                if display_text.startswith(last_streamed_text)
+                                else display_text
+                            )
+                            last_streamed_text = display_text
+                            if not first_token_seen:
+                                first_token_seen = True
+                                ttft_s = time.perf_counter() - stream_start
+                                SSE_TTFT_SECONDS.observe(ttft_s)
+                                span.set_attribute(
+                                    "stream.ttft_ms", round(ttft_s * 1000, 2)
+                                )
+                            yield f"event: token\ndata: {json.dumps({'node': node_name, 'delta': delta, 'text': display_text})}\n\n"
 
-            response = await workflow.aget_state(
-                config={"configurable": {"thread_id": thread_id}}
-            )
-            values = (response.values or {}) if response is not None else {}
-            ai_response = values["generated_response"]
-            after_in = int(values.get("input_tokens") or 0)
-            after_out = int(values.get("output_tokens") or 0)
-            route = values.get("retrieval_required")
-            contexts = values.get("relevant_contexts") or []
-            web_searched = values.get("web_searched", False)
-            is_grounded = values.get("is_grounded")
-            is_answer_relevant = values.get("is_answer_relevant")
+                response = await workflow.aget_state(
+                    config={"configurable": {"thread_id": thread_id}}
+                )
+                values = (response.values or {}) if response is not None else {}
+                ai_response = values["generated_response"]
+                after_in = int(values.get("input_tokens") or 0)
+                after_out = int(values.get("output_tokens") or 0)
+                route = values.get("retrieval_required")
+                contexts = values.get("relevant_contexts") or []
+                web_searched = values.get("web_searched", False)
+                is_grounded = values.get("is_grounded")
+                is_answer_relevant = values.get("is_answer_relevant")
 
-            recorded = True
-            await _finalize_usage(
-                user_id=user_id,
-                thread_id=thread_id,
-                before_in=before_in,
-                before_out=before_out,
-                after_in=after_in,
-                after_out=after_out,
-            )
-            logger.info(
-                "stream_completed",
-                user_id=user_id,
-                thread_id=thread_id,
-                input_tokens_delta=max(0, after_in - before_in),
-                output_tokens_delta=max(0, after_out - before_out),
-            )
+                delta_in = max(0, after_in - before_in)
+                delta_out = max(0, after_out - before_out)
+                span.set_attribute("llm.input_tokens_delta", delta_in)
+                span.set_attribute("llm.output_tokens_delta", delta_out)
+                if route is not None:
+                    span.set_attribute("rag.route", str(route))
+                span.set_attribute("rag.web_searched", bool(web_searched))
 
-            outcome = "completed"
-            yield f"event: done\ndata: {json.dumps({'response': ai_response, 'in_tokens': after_in, 'out_tokens': after_out, 'route': route, 'contexts': contexts, 'web_searched': web_searched, 'is_grounded': is_grounded, 'is_answer_relevant': is_answer_relevant})}\n\n"
-
-    except Exception:
-        outcome = "error"
-        logger.exception(
-            "stream_failed",
-            user_id=user_id,
-            thread_id=thread_id,
-        )
-        yield f"event: error\ndata: {json.dumps({'message': GENERIC_STREAM_ERROR_MESSAGE})}\n\n"
-    finally:
-        SSE_ACTIVE_STREAMS.dec()
-        SSE_STREAM_DURATION_SECONDS.labels(outcome=outcome).observe(
-            time.perf_counter() - stream_start
-        )
-        if started and not recorded:
-            recorded = True
-            task = asyncio.create_task(
-                _finalize_usage(
+                recorded = True
+                await _finalize_usage(
                     user_id=user_id,
                     thread_id=thread_id,
                     before_in=before_in,
                     before_out=before_out,
+                    after_in=after_in,
+                    after_out=after_out,
                 )
+                logger.info(
+                    "stream_completed",
+                    user_id=user_id,
+                    thread_id=thread_id,
+                    input_tokens_delta=delta_in,
+                    output_tokens_delta=delta_out,
+                )
+
+                outcome = "completed"
+                yield f"event: done\ndata: {json.dumps({'response': ai_response, 'in_tokens': after_in, 'out_tokens': after_out, 'route': route, 'contexts': contexts, 'web_searched': web_searched, 'is_grounded': is_grounded, 'is_answer_relevant': is_answer_relevant})}\n\n"
+
+        except Exception as exc:
+            outcome = "error"
+            span.record_exception(exc)
+            span.set_status(StatusCode.ERROR, str(exc))
+            logger.exception(
+                "stream_failed",
+                user_id=user_id,
+                thread_id=thread_id,
             )
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                pass
+            yield f"event: error\ndata: {json.dumps({'message': GENERIC_STREAM_ERROR_MESSAGE})}\n\n"
+        finally:
+            span.set_attribute("stream.outcome", outcome)
+            SSE_ACTIVE_STREAMS.dec()
+            SSE_STREAM_DURATION_SECONDS.labels(outcome=outcome).observe(
+                time.perf_counter() - stream_start
+            )
+            if started and not recorded:
+                recorded = True
+                task = asyncio.create_task(
+                    _finalize_usage(
+                        user_id=user_id,
+                        thread_id=thread_id,
+                        before_in=before_in,
+                        before_out=before_out,
+                    )
+                )
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    pass
 
 
 @router.post(

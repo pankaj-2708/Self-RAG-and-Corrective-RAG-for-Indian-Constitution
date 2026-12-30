@@ -1,4 +1,5 @@
 import time
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import structlog
@@ -10,9 +11,11 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from apps.api.auth import AuthError, auth_error_handler, auth_router
 from apps.api.config import config
+from apps.api.database.setup import engine
 from apps.api.logging import configure_logging, get_logger
 from apps.api.metrics import setup_prometheus
 from apps.api.stream import stream_router
+from apps.api.telemetry import setup_telemetry, shutdown_telemetry
 from apps.api.threads import threads_router
 
 configure_logging(env=config.env.app_env)
@@ -35,7 +38,16 @@ async def internal_server_error_handler(
     )
 
 
-app = FastAPI(root_path=config.server.root_path)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Manage startup and graceful shutdown of telemetry exporters."""
+    try:
+        yield
+    finally:
+        shutdown_telemetry()
+
+
+app = FastAPI(root_path=config.server.root_path, lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -82,6 +94,7 @@ app.include_router(auth_router)
 app.include_router(threads_router)
 app.include_router(stream_router)
 setup_prometheus(app)
+setup_telemetry(app, engine=engine)
 
 
 if __name__ == "__main__":

@@ -90,3 +90,57 @@ class TestLangfuseObservability:
         ):
             observability.flush_langfuse()
             client.flush.assert_called_once()
+
+    def test_configure_langfuse_tracer_provider(self) -> None:
+        fake_provider = object()
+        fake_client = object()
+        with (
+            patch.object(observability, "is_langfuse_enabled", return_value=False),
+            patch.object(observability, "Langfuse") as mock_langfuse,
+        ):
+            assert (
+                observability.configure_langfuse_tracer_provider(
+                    tracer_provider=fake_provider
+                )
+                is None
+            )
+            mock_langfuse.assert_not_called()
+
+        with (
+            patch.object(observability, "is_langfuse_enabled", return_value=True),
+            patch.object(
+                observability, "Langfuse", return_value=fake_client
+            ) as mock_langfuse,
+        ):
+            result = observability.configure_langfuse_tracer_provider(
+                tracer_provider=fake_provider,
+                environment="production",
+                release="0.1.0",
+            )
+            assert result is fake_client
+            mock_langfuse.assert_called_once_with(
+                should_export_span=observability.should_export_span_to_langfuse,
+                tracer_provider=fake_provider,
+                environment="production",
+                release="0.1.0",
+            )
+
+    @pytest.mark.parametrize(
+        ("scope_name", "attributes", "expected"),
+        [
+            ("langfuse-sdk", {}, True),
+            ("custom.scope", {"gen_ai.system": "bedrock"}, True),
+            ("opentelemetry.instrumentation.fastapi", {}, False),
+            ("opentelemetry.instrumentation.sqlalchemy", {}, False),
+            ("opentelemetry.instrumentation.httpx", {}, False),
+            ("opentelemetry.instrumentation.psycopg", {}, False),
+            ("opentelemetry.instrumentation.botocore", {}, False),
+        ],
+    )
+    def test_should_export_span_to_langfuse(
+        self, scope_name: str, attributes: dict[str, str], expected: bool
+    ) -> None:
+        span = MagicMock()
+        span.instrumentation_scope.name = scope_name
+        span.attributes = attributes
+        assert observability.should_export_span_to_langfuse(span) is expected

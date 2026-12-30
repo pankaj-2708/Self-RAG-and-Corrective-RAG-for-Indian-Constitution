@@ -2,8 +2,10 @@ import os
 from typing import Any
 
 import structlog
-from langfuse import get_client
+from langfuse import Langfuse, get_client
+from langfuse._client.span_filter import is_default_export_span
 from langfuse.langchain import CallbackHandler
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 
 logger = structlog.get_logger(__name__)
 
@@ -18,6 +20,38 @@ def is_langfuse_enabled() -> bool:
     public_key = os.getenv("LANGFUSE_PUBLIC_KEY", "").strip()
     secret_key = os.getenv("LANGFUSE_SECRET_KEY", "").strip()
     return bool(public_key and secret_key)
+
+
+def should_export_span_to_langfuse(span: ReadableSpan) -> bool:
+    """Allow only Langfuse SDK, gen_ai.*, and known LLM spans to go to Langfuse Cloud."""
+    return is_default_export_span(span)
+
+
+def configure_langfuse_tracer_provider(
+    *,
+    tracer_provider: TracerProvider | None = None,
+    environment: str | None = None,
+    release: str | None = None,
+) -> Langfuse | None:
+    """Initialize Langfuse reusing a shared OpenTelemetry TracerProvider when provided."""
+    if not is_langfuse_enabled():
+        return None
+    try:
+        kwargs: dict[str, Any] = {
+            "should_export_span": should_export_span_to_langfuse,
+        }
+        if tracer_provider is not None:
+            kwargs["tracer_provider"] = tracer_provider
+        if environment:
+            kwargs["environment"] = environment
+        if release:
+            kwargs["release"] = release
+        return Langfuse(**kwargs)
+    except Exception:
+        logger.warning(
+            "Failed to initialize Langfuse with shared TracerProvider", exc_info=True
+        )
+        return None
 
 
 def get_langfuse_handler() -> CallbackHandler | None:

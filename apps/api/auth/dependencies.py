@@ -11,6 +11,7 @@ from apps.api.auth.security import decode_access_token
 from apps.api.config import config
 from apps.api.database.setup import get_session
 from apps.api.database.tables import User
+from apps.api.telemetry import set_span_attributes
 
 
 async def get_current_user(
@@ -27,4 +28,5 @@ async def get_current_user(
     user = result.scalar_one_or_none()
     if user is None:
         raise UnauthorizedError()
+    set_span_attributes(**{"app.user_id": user.user_id})
     return user

@@ -141,10 +141,7 @@ async def get_workflow(db_uri: str | None = None):
         langfuse_handler = get_langfuse_handler()
         if langfuse_handler is not None:
             workflow = workflow.with_config({"callbacks": [langfuse_handler]})
-        try:
-            yield workflow, ck_ptr
-        finally:
-            flush_langfuse()
+        yield workflow, ck_ptr
 
 
 def save_workflow_image(output_path: str = "assets/workflow_image.png") -> None:

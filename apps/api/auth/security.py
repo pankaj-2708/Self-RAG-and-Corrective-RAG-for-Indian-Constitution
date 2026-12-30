@@ -15,6 +15,7 @@ from fastapi import Response
 
 from apps.api.auth.exceptions import UnauthorizedError
 from apps.api.config import config
+from apps.api.telemetry import traced
 
 _password_hasher = PasswordHasher()
 
@@ -33,11 +34,13 @@ def _peppered_password(password: str) -> str:
     ).hexdigest()
 
 
+@traced("auth.hash_password")
 def hash_password(password: str) -> str:
     """Hash a password with HMAC-SHA256 pepper followed by Argon2."""
     return _password_hasher.hash(_peppered_password(password))
 
 
+@traced("auth.verify_password")
 def verify_password(password: str, password_hash: str) -> bool:
     """Verify a plaintext password against a stored Argon2 hash."""
     try:

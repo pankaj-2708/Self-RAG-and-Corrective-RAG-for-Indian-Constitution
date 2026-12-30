@@ -135,6 +135,18 @@ class EnvConfig:
 
 
 @dataclass(frozen=True)
+class TelemetryConfig:
+    """OpenTelemetry tracing and OTLP gRPC exporter settings."""
+
+    enabled: bool = False
+    service_name: str = "constitution-rag-api"
+    service_version: str = "0.1.0"
+    otlp_endpoint: str = "http://localhost:4317"
+    otlp_insecure: bool = True
+    sample_rate: float = 1.0
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Top-level configuration container for the API."""
 
@@ -149,6 +161,7 @@ class AppConfig:
     threads: ThreadsConfig = field(default_factory=ThreadsConfig)
     usage: UsageConfig = field(default_factory=UsageConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
+    telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
 
 
 def _parse_app_env(value: str | None) -> AppEnv:
@@ -259,6 +272,34 @@ def _load_usage_config() -> UsageConfig:
     )
 
 
+def _parse_float(value: str | None, default: float) -> float:
+    """Parse a float environment variable."""
+    if value is None or not value.strip():
+        return default
+    return float(value.strip())
+
+
+def _load_telemetry_config() -> TelemetryConfig:
+    """Load OpenTelemetry configuration from environment variables."""
+    sample_rate = _parse_float(os.getenv("OTEL_TRACES_SAMPLE_RATE"), default=1.0)
+    if not 0.0 <= sample_rate <= 1.0:
+        raise ValueError(
+            f"Invalid OTEL_TRACES_SAMPLE_RATE {sample_rate!r}; expected 0.0..1.0"
+        )
+    return TelemetryConfig(
+        enabled=_parse_bool(os.getenv("OTEL_ENABLED"), default=False),
+        service_name=os.getenv("OTEL_SERVICE_NAME", "constitution-rag-api"),
+        service_version=os.getenv("OTEL_SERVICE_VERSION", "0.1.0"),
+        otlp_endpoint=os.getenv(
+            "OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317"
+        ),
+        otlp_insecure=_parse_bool(
+            os.getenv("OTEL_EXPORTER_OTLP_INSECURE"), default=True
+        ),
+        sample_rate=sample_rate,
+    )
+
+
 def load_config() -> AppConfig:
     """Load environment variables and return an AppConfig with defaults."""
     env = _load_env()
@@ -268,6 +309,7 @@ def load_config() -> AppConfig:
         cors=_load_cors_config(),
         database=_load_database_config(env.app_env),
         usage=_load_usage_config(),
+        telemetry=_load_telemetry_config(),
     )
 
 
