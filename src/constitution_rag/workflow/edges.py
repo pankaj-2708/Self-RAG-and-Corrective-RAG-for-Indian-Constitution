@@ -1,5 +1,6 @@
 import structlog
 
+from .metrics import RAG_ROUTE_DECISIONS_TOTAL, RAG_WEB_FALLBACK_TOTAL
 from .state import schema
 
 logger = structlog.get_logger(__name__)
@@ -7,6 +8,7 @@ logger = structlog.get_logger(__name__)
 
 def retrieval_decider_condition(state: schema):
     decision = state["retrieval_required"]
+    RAG_ROUTE_DECISIONS_TOTAL.labels(route=str(decision)).inc()
     logger.info("workflow_decision", edge="retrieval_decider", decision=decision)
     return decision
 
@@ -25,6 +27,8 @@ def output_guardrail_condition(state: schema):
 
 def is_relevant_condition(state: schema):
     decision = len(state["relevant_contexts"]) > 0
+    if not decision:
+        RAG_WEB_FALLBACK_TOTAL.labels(trigger="no_relevant_context").inc()
     logger.info(
         "workflow_decision",
         edge="is_relevant",

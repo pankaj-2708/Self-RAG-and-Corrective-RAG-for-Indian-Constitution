@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -20,6 +21,13 @@ from apps.api.config import config
 from apps.api.database.setup import SessionLocal, get_session
 from apps.api.database.tables import Threads, UsageEvents, User
 from apps.api.logging import get_logger
+from apps.api.metrics import (
+    RATE_LIMIT_EXCEEDED_TOTAL,
+    SSE_ACTIVE_STREAMS,
+    SSE_STREAM_DURATION_SECONDS,
+    SSE_TTFT_SECONDS,
+    USAGE_RECORDING_ERRORS_TOTAL,
+)
 from apps.api.stream.schemas import StreamRequest
 from apps.api.stream.events import (
     RESPONSE_STREAM_NODES,
@@ -194,6 +202,7 @@ async def _finalize_usage(
             )
             await session.commit()
     except Exception:
+        USAGE_RECORDING_ERRORS_TOTAL.inc()
         logger.exception(
             "usage_recording_failed",
             user_id=user_id,
@@ -207,6 +216,10 @@ async def stream_workflow(user_id: str, thread_id: str, user_query: str):
     before_out = 0
     started = False
     recorded = False
+    stream_start = time.perf_counter()
+    first_token_seen = False
+    outcome = "client_disconnect"
+    SSE_ACTIVE_STREAMS.inc()
 
     try:
         async with get_workflow() as (workflow, ck_ptr):
@@ -268,6 +281,9 @@ async def stream_workflow(user_id: str, thread_id: str, user_query: str):
                             else display_text
                         )
                         last_streamed_text = display_text
+                        if not first_token_seen:
+                            first_token_seen = True
+                            SSE_TTFT_SECONDS.observe(time.perf_counter() - stream_start)
                         yield f"event: token\ndata: {json.dumps({'node': node_name, 'delta': delta, 'text': display_text})}\n\n"
 
             response = await workflow.aget_state(
@@ -300,9 +316,11 @@ async def stream_workflow(user_id: str, thread_id: str, user_query: str):
                 output_tokens_delta=max(0, after_out - before_out),
             )
 
+            outcome = "completed"
             yield f"event: done\ndata: {json.dumps({'response': ai_response, 'in_tokens': after_in, 'out_tokens': after_out, 'route': route, 'contexts': contexts, 'web_searched': web_searched, 'is_grounded': is_grounded, 'is_answer_relevant': is_answer_relevant})}\n\n"
 
     except Exception:
+        outcome = "error"
         logger.exception(
             "stream_failed",
             user_id=user_id,
@@ -310,6 +328,10 @@ async def stream_workflow(user_id: str, thread_id: str, user_query: str):
         )
         yield f"event: error\ndata: {json.dumps({'message': GENERIC_STREAM_ERROR_MESSAGE})}\n\n"
     finally:
+        SSE_ACTIVE_STREAMS.dec()
+        SSE_STREAM_DURATION_SECONDS.labels(outcome=outcome).observe(
+            time.perf_counter() - stream_start
+        )
         if started and not recorded:
             recorded = True
             task = asyncio.create_task(
@@ -355,6 +377,10 @@ async def stream(
         input_used > config.usage.input_token_limit
         or output_used > config.usage.output_token_limit
     ):
+        if input_used > config.usage.input_token_limit:
+            RATE_LIMIT_EXCEEDED_TOTAL.labels(limit_type="input").inc()
+        if output_used > config.usage.output_token_limit:
+            RATE_LIMIT_EXCEEDED_TOTAL.labels(limit_type="output").inc()
         logger.warning(
             "rate_limit_exceeded",
             user_id=user_id,

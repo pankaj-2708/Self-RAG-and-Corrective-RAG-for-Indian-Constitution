@@ -6,6 +6,7 @@ from fastapi import Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from apps.api.logging import get_logger
+from apps.api.metrics import AUTH_FAILURES_TOTAL
 
 logger = get_logger(__name__)
 
@@ -71,6 +72,7 @@ class AccountExistsOAuthError(AuthError):
 
 async def auth_error_handler(request: Request, exc: AuthError) -> Response:
     """Convert AuthError subclasses into JSON or 303 redirect responses."""
+    AUTH_FAILURES_TOTAL.labels(reason=type(exc).__name__).inc()
     logger.warning(
         "auth_error",
         error=type(exc).__name__,

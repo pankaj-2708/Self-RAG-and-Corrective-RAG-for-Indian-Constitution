@@ -11,6 +11,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from apps.api.auth import AuthError, auth_error_handler, auth_router
 from apps.api.config import config
 from apps.api.logging import configure_logging, get_logger
+from apps.api.metrics import setup_prometheus
 from apps.api.stream import stream_router
 from apps.api.threads import threads_router
 
@@ -80,6 +81,7 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(threads_router)
 app.include_router(stream_router)
+setup_prometheus(app)
 
 
 if __name__ == "__main__":

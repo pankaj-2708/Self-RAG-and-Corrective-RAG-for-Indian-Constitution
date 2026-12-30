@@ -33,6 +33,8 @@ dependencies = [
     "matplotlib>=3.11.0",
     "pandas>=3.0.2",
     "pdfplumber>=0.11.9",
+    "prometheus-client>=0.27.0",
+    "prometheus-fastapi-instrumentator>=8.1.1",
     "psycopg[binary]>=3.3.10",
     "pydantic>=2.0.0",
     "pymupdf>=1.27.2.2",
@@ -74,6 +76,8 @@ api = [
     "langgraph>=1.1.6",
     "langgraph-checkpoint-postgres>=3.3.0",
     "psycopg[binary]>=3.3.10",
+    "prometheus-client>=0.27.0",
+    "prometheus-fastapi-instrumentator>=8.1.1",
 ]
 
 [project.scripts]
@@ -81,3 +85,7 @@ constitution-rag = "constitution_rag.cli:run"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/constitution_rag"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
