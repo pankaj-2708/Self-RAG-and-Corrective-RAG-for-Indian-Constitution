@@ -1,10 +1,9 @@
-"""Unit and integration tests for POST /stream, quota checks, ownership, and usage tracking."""
+"""Unit and integration tests for POST /stream, concurrency control, quota checks, and usage tracking."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -15,17 +14,20 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import IntegrityError
 
 from apps.api.auth import AuthError, auth_error_handler
 from apps.api.auth.security import create_access_token
 from apps.api.config import config
 from apps.api.database.setup import get_session
-from apps.api.database.tables import Threads, UsageEvents, User
+from apps.api.database.tables import Run, RunStatus, Threads, UsageEvents, User
 from apps.api.main import app as main_app
 from apps.api.main import internal_server_error_handler
 from apps.api.stream import stream_router
-from apps.api.stream.router import (
+from apps.api.stream.service import (
     GENERIC_STREAM_ERROR_MESSAGE,
+    QUOTA_EXCEEDED_MESSAGE,
+    TIMEOUT_ERROR_MESSAGE,
     _extract_tokens_from_checkpoint,
     stream_workflow,
 )
@@ -39,6 +41,10 @@ class _FakeResult:
         assert len(self._rows) == 1
         return self._rows[0]
 
+    def scalar_one(self) -> object:
+        assert len(self._rows) == 1
+        return self._rows[0]
+
     def one_or_none(self) -> object | None:
         return self._rows[0] if self._rows else None
 
@@ -47,17 +53,21 @@ class _FakeResult:
 
 
 class _FakeAsyncSession:
-    """In-memory async session stub for User, Threads, and UsageEvents queries."""
+    """In-memory async session stub for User, Threads, UsageEvents, and Run queries."""
 
     def __init__(self) -> None:
         self.users: dict[str, User] = {}
         self.threads: dict[str, Threads] = {}
+        self.runs: dict[str, Run] = {}
         self.usage_events: list[UsageEvents] = []
+        self.pending_runs: list[Run] = []
         self.committed = False
         self.rolled_back = False
         self.closed = False
         self.last_insert_sql: str | None = None
         self.last_update_sql: str | None = None
+        self.last_user_lock_sql: str | None = None
+        self.cte_queries: list[dict] = []
         self.events_log: list[str] = []
         # Optional hook called during ON CONFLICT insert to simulate concurrent creation.
         self.on_thread_insert_race: tuple[str, str] | None = None
@@ -66,15 +76,68 @@ class _FakeAsyncSession:
         if isinstance(obj, UsageEvents):
             self.usage_events.append(obj)
             self.events_log.append("usage_recorded")
+        elif isinstance(obj, Run):
+            self.pending_runs.append(obj)
+            self.events_log.append("run_added")
 
-    async def execute(self, stmt) -> _FakeResult:  # type: ignore[no-untyped-def]
+    async def execute(self, stmt, params=None) -> _FakeResult:  # type: ignore[no-untyped-def]
+        # SQLAlchemy Core data-modifying CTE for atomic per-node token insert + quota check.
+        if getattr(stmt, "is_select", False):
+            compiled_check = stmt.compile(dialect=postgresql.dialect())
+            sql_text = str(compiled_check)
+            if "with inserted as" in sql_text.lower():
+                p = compiled_check.params
+                ev = UsageEvents(
+                    usage_event_id=p["param_1"],
+                    user_id=p["param_2"],
+                    thread_id=p["param_3"],
+                    input_token_count=p["param_4"],
+                    output_token_count=p["param_5"],
+                    created_at=datetime.now(UTC),
+                )
+                self.usage_events.append(ev)
+                window_start = p["created_at_1"]
+                uid = p["user_id_1"]
+                in_used = sum(
+                    e.input_token_count
+                    for e in self.usage_events
+                    if e.user_id == uid and e.created_at >= window_start
+                )
+                out_used = sum(
+                    e.output_token_count
+                    for e in self.usage_events
+                    if e.user_id == uid and e.created_at >= window_start
+                )
+                in_limit = p["input_used_1"]
+                out_limit = p["output_used_1"]
+                quota_exceeded = in_used >= in_limit or out_used >= out_limit
+                self.cte_queries.append(
+                    {
+                        "in_tokens": p["param_4"],
+                        "out_tokens": p["param_5"],
+                        "in_used": in_used,
+                        "out_used": out_used,
+                        "quota_exceeded": quota_exceeded,
+                    }
+                )
+                self.events_log.append("cte_usage_checked")
+                return _FakeResult(
+                    [
+                        SimpleNamespace(
+                            input_used=in_used,
+                            output_used=out_used,
+                            quota_exceeded=quota_exceeded,
+                        )
+                    ]
+                )
+
         if getattr(stmt, "is_insert", False):
             compiled = stmt.compile(dialect=postgresql.dialect())
             self.last_insert_sql = str(compiled)
-            params = compiled.params
-            tid = params["thread_id"]
-            uid = params["user_id"]
-            title = params["title"]
+            p = compiled.params
+            tid = p["thread_id"]
+            uid = p["user_id"]
+            title = p["title"]
 
             if self.on_thread_insert_race is not None:
                 race_tid, race_uid = self.on_thread_insert_race
@@ -101,21 +164,61 @@ class _FakeAsyncSession:
 
         if getattr(stmt, "is_update", False):
             compiled = stmt.compile(dialect=postgresql.dialect())
-            self.last_update_sql = str(compiled)
-            tid = compiled.params.get("thread_id_1")
-            if tid in self.threads:
-                self.threads[tid].updated_at = datetime.now(UTC)
-            self.events_log.append("thread_updated_at_set")
-            return _FakeResult([])
+            sql_str = str(compiled)
+            table_name = getattr(stmt.table, "name", "")
+
+            if table_name == "threads":
+                self.last_update_sql = sql_str
+                tid = compiled.params.get("thread_id_1")
+                if tid in self.threads:
+                    self.threads[tid].updated_at = datetime.now(UTC)
+                self.events_log.append("thread_updated_at_set")
+                return _FakeResult([])
+
+            if table_name == "runs":
+                p = compiled.params
+                new_status = p.get("status")
+                # Finalize run update (WHERE run_id = ... AND status = 'running')
+                if "run_id_1" in p:
+                    rid = p["run_id_1"]
+                    run = self.runs.get(rid)
+                    if run is not None and run.status == RunStatus.RUNNING:
+                        run.status = new_status
+                        run.finished_at = datetime.now(UTC)
+                        self.events_log.append(f"run_finalized:{new_status}")
+                    return _FakeResult([])
+
+                # Stale run reaper update (WHERE user_id = ... AND status = 'running' AND started_at < now() - interval)
+                uid = p.get("user_id_1")
+                cutoff = datetime.now(UTC) - timedelta(
+                    seconds=config.runs.stale_timeout_seconds
+                )
+                for run in self.runs.values():
+                    if (
+                        run.user_id == uid
+                        and run.status == RunStatus.RUNNING
+                        and run.started_at < cutoff
+                    ):
+                        run.status = new_status
+                        run.finished_at = datetime.now(UTC)
+                        self.events_log.append("stale_run_reaped")
+                return _FakeResult([])
 
         col_desc = stmt.column_descriptions[0]
         entity = col_desc.get("entity")
         expr = col_desc.get("expr")
 
-        if entity is User:
+        if entity is User or expr is User.user_id:
+            compiled = stmt.compile(dialect=postgresql.dialect())
+            sql_str = str(compiled)
+            if "for update" in sql_str.lower():
+                self.last_user_lock_sql = sql_str
+                self.events_log.append("user_locked_for_update")
             user_id = stmt._where_criteria[0].right.value
             user = self.users.get(user_id)
-            return _FakeResult([user] if user is not None else [])
+            if entity is User:
+                return _FakeResult([user] if user is not None else [])
+            return _FakeResult([user.user_id] if user is not None else [])
 
         if col_desc.get("name") == "input_used":
             criteria = list(stmt._where_criteria)
@@ -135,6 +238,17 @@ class _FakeAsyncSession:
                 [SimpleNamespace(input_used=in_total, output_used=out_total)]
             )
 
+        if "count(" in str(expr).lower() and "runs.run_id" in str(expr).lower():
+            criteria = list(stmt._where_criteria)
+            user_id = criteria[0].right.value
+            target_status = criteria[1].right.value
+            count = sum(
+                1
+                for r in self.runs.values()
+                if r.user_id == user_id and r.status == target_status
+            )
+            return _FakeResult([count])
+
         if expr is Threads.user_id:
             thread_id = stmt._where_criteria[0].right.value
             thread = self.threads.get(thread_id)
@@ -143,10 +257,31 @@ class _FakeAsyncSession:
         raise AssertionError(f"Unsupported statement in fake session: {stmt}")
 
     async def commit(self) -> None:
+        # Simulate PostgreSQL partial unique index uq_runs_thread_id_running.
+        for run in list(self.pending_runs):
+            if run.status == RunStatus.RUNNING:
+                conflict = any(
+                    existing.thread_id == run.thread_id
+                    and existing.status == RunStatus.RUNNING
+                    for existing in self.runs.values()
+                )
+                if conflict:
+                    self.pending_runs.clear()
+                    raise IntegrityError(
+                        "INSERT INTO runs ...",
+                        {},
+                        Exception("duplicate key value violates unique constraint uq_runs_thread_id_running"),
+                    )
+        for run in self.pending_runs:
+            if run.started_at is None:
+                run.started_at = datetime.now(UTC)
+            self.runs[run.run_id] = run
+        self.pending_runs.clear()
         self.committed = True
         self.events_log.append("session_committed")
 
     async def rollback(self) -> None:
+        self.pending_runs.clear()
         self.rolled_back = True
 
     async def close(self) -> None:
@@ -211,6 +346,25 @@ def _seed_thread(
     return thread
 
 
+def _seed_run(
+    session: _FakeAsyncSession,
+    user_id: str,
+    thread_id: str,
+    status: RunStatus = RunStatus.RUNNING,
+    started_at: datetime | None = None,
+) -> Run:
+    run = Run(
+        run_id=str(uuid4()),
+        user_id=user_id,
+        thread_id=thread_id,
+        status=status,
+        started_at=started_at or datetime.now(UTC),
+        finished_at=None if status == RunStatus.RUNNING else datetime.now(UTC),
+    )
+    session.runs[run.run_id] = run
+    return run
+
+
 def _seed_usage(
     session: _FakeAsyncSession,
     user_id: str,
@@ -267,11 +421,12 @@ def _make_checkpoint(in_tokens: int, out_tokens: int):
 def _mock_workflow(
     *,
     before_tuple=None,
-    after_tuple=None,
     stream_items: list[tuple[str, object]] | None = None,
+    node_token_callbacks: list[tuple[int, int]] | None = None,
     final_state: dict | None = None,
     astream_error: Exception | None = None,
     aget_tuple_error: Exception | None = None,
+    astream_delay_seconds: float = 0.0,
     session_for_ordering: _FakeAsyncSession | None = None,
 ):
     stats = {
@@ -279,6 +434,8 @@ def _mock_workflow(
         "astream_calls": 0,
         "aget_tuple_calls": 0,
         "captured_states": [],
+        "captured_configs": [],
+        "nodes_executed_after_callback": 0,
     }
 
     class _FakeCheckpointer:
@@ -286,19 +443,29 @@ def _mock_workflow(
             stats["aget_tuple_calls"] += 1
             if aget_tuple_error is not None:
                 raise aget_tuple_error
-            if stats["connections"] == 1:
-                return before_tuple
-            return after_tuple
+            return before_tuple
 
     class _FakeWorkflow:
-        async def astream(self, state, _cfg, stream_mode=None):  # type: ignore[no-untyped-def]
+        async def astream(self, state, cfg, stream_mode=None):  # type: ignore[no-untyped-def]
             stats["astream_calls"] += 1
             stats["captured_states"].append(state)
+            stats["captured_configs"].append(cfg)
             if session_for_ordering is not None:
                 assert session_for_ordering.closed is True
                 session_for_ordering.events_log.append("workflow_started")
-            for item in stream_items or []:
+            if astream_delay_seconds > 0:
+                await asyncio.sleep(astream_delay_seconds)
+            cb = (cfg.get("configurable") or {}).get("on_tokens_used")
+            for idx, item in enumerate(stream_items or []):
                 yield item
+                if (
+                    node_token_callbacks is not None
+                    and idx < len(node_token_callbacks)
+                    and cb is not None
+                ):
+                    in_tok, out_tok = node_token_callbacks[idx]
+                    await cb(in_tok, out_tok)
+                    stats["nodes_executed_after_callback"] += 1
             if astream_error is not None:
                 raise astream_error
 
@@ -352,8 +519,118 @@ class TestAuthAndValidation:
         assert resp.status_code == 422
 
 
+class TestConcurrencyAndAdmission:
+    def test_same_thread_running_run_returns_409_via_unique_index(self) -> None:
+        session = _FakeAsyncSession()
+        user = _seed_user(session)
+        thread = _seed_thread(session, user.user_id)
+        _seed_run(session, user.user_id, thread.thread_id, status=RunStatus.RUNNING)
+        client = TestClient(_make_app(session))
+
+        resp = client.post(
+            "/stream",
+            json={"thread_id": thread.thread_id, "query": "Second concurrent turn"},
+            cookies=_auth_cookies(user),
+        )
+        assert resp.status_code == 409
+        assert session.rolled_back is True
+        assert session.closed is True
+        assert session.last_user_lock_sql is not None
+        assert "for update" in session.last_user_lock_sql.lower()
+
+    def test_three_active_runs_for_user_returns_429(self) -> None:
+        session = _FakeAsyncSession()
+        user = _seed_user(session)
+        for _ in range(3):
+            t = _seed_thread(session, user.user_id)
+            _seed_run(session, user.user_id, t.thread_id, status=RunStatus.RUNNING)
+        new_thread = _seed_thread(session, user.user_id)
+        client = TestClient(_make_app(session))
+
+        resp = client.post(
+            "/stream",
+            json={"thread_id": new_thread.thread_id, "query": "Fourth run"},
+            cookies=_auth_cookies(user),
+        )
+        assert resp.status_code == 429
+        assert resp.json()["detail"] == "Too many concurrent runs"
+        assert session.closed is True
+
+    def test_stale_run_older_than_6_minutes_is_marked_failed_and_unblocks_thread(
+        self,
+    ) -> None:
+        session = _FakeAsyncSession()
+        user = _seed_user(session)
+        thread = _seed_thread(session, user.user_id)
+        stale_run = _seed_run(
+            session,
+            user.user_id,
+            thread.thread_id,
+            status=RunStatus.RUNNING,
+            started_at=datetime.now(UTC) - timedelta(minutes=7),
+        )
+        fake_wf, _ = _mock_workflow(
+            before_tuple=_make_checkpoint(10, 5),
+            final_state={
+                "generated_response": "Recovered!",
+                "input_tokens": 20,
+                "output_tokens": 10,
+            },
+        )
+        client = TestClient(_make_app(session))
+
+        with (
+            patch("apps.api.stream.service.get_workflow", fake_wf),
+            patch(
+                "apps.api.stream.service.SessionLocal",
+                lambda: _FakeSessionContext(session),
+            ),
+        ):
+            resp = client.post(
+                "/stream",
+                json={"thread_id": thread.thread_id, "query": "Retry after crash"},
+                cookies=_auth_cookies(user),
+            )
+
+        assert resp.status_code == 200
+        assert stale_run.status == RunStatus.FAILED
+        assert stale_run.finished_at is not None
+        assert "stale_run_reaped" in session.events_log
+        # New run was created and completed.
+        assert len(session.runs) == 2
+        new_runs = [r for rid, r in session.runs.items() if rid != stale_run.run_id]
+        assert new_runs[0].status == RunStatus.COMPLETED
+        assert new_runs[0].finished_at is not None
+
+    def test_rejected_new_thread_does_not_create_orphan_thread_row(self) -> None:
+        session = _FakeAsyncSession()
+        user = _seed_user(session)
+        existing_thread = _seed_thread(session, user.user_id)
+        _seed_usage(
+            session,
+            user.user_id,
+            existing_thread.thread_id,
+            in_tokens=config.usage.input_token_limit,
+            out_tokens=0,
+        )
+        new_tid = str(uuid4())
+        fake_wf, _ = _mock_workflow(before_tuple=None)
+        client = TestClient(_make_app(session))
+
+        with patch("apps.api.stream.service.get_workflow", fake_wf):
+            resp = client.post(
+                "/stream",
+                json={"thread_id": new_tid, "query": "Should be rejected"},
+                cookies=_auth_cookies(user),
+            )
+
+        assert resp.status_code == 429
+        assert new_tid not in session.threads
+        assert len(session.runs) == 0
+
+
 class TestUsageLimits:
-    def test_input_usage_exceeding_limit_returns_429(self) -> None:
+    def test_input_usage_at_limit_returns_429(self) -> None:
         session = _FakeAsyncSession()
         user = _seed_user(session)
         thread = _seed_thread(session, user.user_id)
@@ -361,7 +638,7 @@ class TestUsageLimits:
             session,
             user.user_id,
             thread.thread_id,
-            in_tokens=config.usage.input_token_limit + 1,
+            in_tokens=config.usage.input_token_limit,
             out_tokens=0,
         )
         client = TestClient(_make_app(session))
@@ -419,9 +696,9 @@ class TestUsageLimits:
         client = TestClient(_make_app(session))
 
         with (
-            patch("apps.api.stream.router.get_workflow", fake_wf),
+            patch("apps.api.stream.service.get_workflow", fake_wf),
             patch(
-                "apps.api.stream.router.SessionLocal",
+                "apps.api.stream.service.SessionLocal",
                 lambda: _FakeSessionContext(session),
             ),
         ):
@@ -442,7 +719,7 @@ class TestThreadOwnershipAndCreation:
         fake_wf, stats = _mock_workflow()
         client = TestClient(_make_app(session))
 
-        with patch("apps.api.stream.router.get_workflow", fake_wf):
+        with patch("apps.api.stream.service.get_workflow", fake_wf):
             resp = client.post(
                 "/stream",
                 json={"thread_id": other_thread.thread_id, "query": "Hijack"},
@@ -460,7 +737,7 @@ class TestThreadOwnershipAndCreation:
         fake_wf, stats = _mock_workflow(before_tuple=_make_checkpoint(10, 5))
         client = TestClient(_make_app(session))
 
-        with patch("apps.api.stream.router.get_workflow", fake_wf):
+        with patch("apps.api.stream.service.get_workflow", fake_wf):
             resp = client.post(
                 "/stream",
                 json={"thread_id": orphan_tid, "query": "Take over"},
@@ -490,9 +767,9 @@ class TestThreadOwnershipAndCreation:
         client = TestClient(_make_app(session))
 
         with (
-            patch("apps.api.stream.router.get_workflow", fake_wf),
+            patch("apps.api.stream.service.get_workflow", fake_wf),
             patch(
-                "apps.api.stream.router.SessionLocal",
+                "apps.api.stream.service.SessionLocal",
                 lambda: _FakeSessionContext(session),
             ),
         ):
@@ -520,7 +797,7 @@ class TestThreadOwnershipAndCreation:
         fake_wf, stats = _mock_workflow(before_tuple=None)
         client = TestClient(_make_app(session))
 
-        with patch("apps.api.stream.router.get_workflow", fake_wf):
+        with patch("apps.api.stream.service.get_workflow", fake_wf):
             resp = client.post(
                 "/stream",
                 json={"thread_id": new_tid, "query": "Race query"},
@@ -548,9 +825,9 @@ class TestThreadOwnershipAndCreation:
         client = TestClient(_make_app(session))
 
         with (
-            patch("apps.api.stream.router.get_workflow", fake_wf),
+            patch("apps.api.stream.service.get_workflow", fake_wf),
             patch(
-                "apps.api.stream.router.SessionLocal",
+                "apps.api.stream.service.SessionLocal",
                 lambda: _FakeSessionContext(session),
             ),
         ):
@@ -564,8 +841,8 @@ class TestThreadOwnershipAndCreation:
         assert stats["astream_calls"] == 1
 
 
-class TestStreamingAndUsageRecording:
-    def test_normal_run_closes_session_before_stream_records_delta_and_updates_timestamp(
+class TestStreamingQuotaTimeoutAndFinalization:
+    def test_normal_run_closes_session_before_stream_records_per_node_and_completes_run(
         self,
     ) -> None:
         session = _FakeAsyncSession()
@@ -576,8 +853,10 @@ class TestStreamingAndUsageRecording:
         fake_wf, _ = _mock_workflow(
             before_tuple=_make_checkpoint(100, 50),
             stream_items=[
-                ("updates", {"retrieval_decider_node": {"retrieval_required": "None"}})
+                ("updates", {"retrieval_decider_node": {"retrieval_required": "None"}}),
+                ("updates", {"direct_generation_node": {}}),
             ],
+            node_token_callbacks=[(25, 10), (50, 20)],
             final_state={
                 "generated_response": "Article 14 guarantees equality.",
                 "input_tokens": 175,
@@ -589,9 +868,9 @@ class TestStreamingAndUsageRecording:
         client = TestClient(_make_app(session))
 
         with (
-            patch("apps.api.stream.router.get_workflow", fake_wf),
+            patch("apps.api.stream.service.get_workflow", fake_wf),
             patch(
-                "apps.api.stream.router.SessionLocal",
+                "apps.api.stream.service.SessionLocal",
                 lambda: _FakeSessionContext(session),
             ),
         ):
@@ -603,48 +882,148 @@ class TestStreamingAndUsageRecording:
 
         assert resp.status_code == 200
         events = _parse_sse_events(resp.text)
-        assert [name for name, _ in events] == ["node_complete", "done"]
-        assert events[1][1]["response"] == "Article 14 guarantees equality."
+        assert [name for name, _ in events] == [
+            "node_complete",
+            "node_complete",
+            "done",
+        ]
+        assert events[2][1]["response"] == "Article 14 guarantees equality."
 
-        # Delta stored in usage_events must be after - before.
-        assert len(session.usage_events) == 1
-        ev = session.usage_events[0]
-        assert ev.user_id == user.user_id
-        assert ev.thread_id == thread.thread_id
-        assert ev.input_token_count == 75
-        assert ev.output_token_count == 30
+        # Two CTE calls recorded (one per node) with NO end-of-stream double count.
+        assert len(session.cte_queries) == 2
+        assert len(session.usage_events) == 2
+        assert sum(e.input_token_count for e in session.usage_events) == 75
+        assert sum(e.output_token_count for e in session.usage_events) == 30
 
-        # updated_at must be set explicitly via now().
+        # Run inserted, committed before workflow, and finalized as completed.
+        assert len(session.runs) == 1
+        run = next(iter(session.runs.values()))
+        assert run.status == RunStatus.COMPLETED
+        assert run.finished_at is not None
+
+        # updated_at explicitly bumped with now().
         assert session.last_update_sql is not None
         assert "now()" in session.last_update_sql.lower()
         assert session.threads[thread.thread_id].updated_at > old_ts
 
-        # Session closed before workflow started.
+        # Admission session closed before workflow started.
         assert session.events_log.index("session_closed") < session.events_log.index(
             "workflow_started"
         )
 
-    def test_workflow_error_emits_generic_error_logs_real_error_and_records_usage_once(
+    def test_mid_run_quota_exceeded_stops_workflow_and_sets_quota_exceeded_status(
+        self,
+    ) -> None:
+        session = _FakeAsyncSession()
+        user = _seed_user(session)
+        thread = _seed_thread(session, user.user_id)
+        _seed_usage(
+            session,
+            user.user_id,
+            thread.thread_id,
+            in_tokens=config.usage.input_token_limit - 10,
+            out_tokens=0,
+        )
+
+        fake_wf, stats = _mock_workflow(
+            before_tuple=_make_checkpoint(0, 0),
+            stream_items=[
+                ("updates", {"retrieval_decider_node": {"retrieval_required": "None"}}),
+                ("updates", {"direct_generation_node": {}}),
+            ],
+            node_token_callbacks=[(25, 5), (50, 20)],
+            final_state={"generated_response": "Should never finish"},
+        )
+        client = TestClient(_make_app(session))
+
+        with (
+            patch("apps.api.stream.service.get_workflow", fake_wf),
+            patch(
+                "apps.api.stream.service.SessionLocal",
+                lambda: _FakeSessionContext(session),
+            ),
+        ):
+            resp = client.post(
+                "/stream",
+                json={"thread_id": thread.thread_id, "query": "Over quota"},
+                cookies=_auth_cookies(user),
+            )
+
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text)
+        assert events[-1] == ("error", {"message": QUOTA_EXCEEDED_MESSAGE})
+        # Stopped immediately when first node's callback raised QuotaExceededError.
+        assert stats["nodes_executed_after_callback"] == 0
+        assert len(session.cte_queries) == 1
+        assert session.cte_queries[0]["quota_exceeded"] is True
+
+        run = next(iter(session.runs.values()))
+        assert run.status == RunStatus.QUOTA_EXCEEDED
+        assert run.finished_at is not None
+
+    def test_timeout_marks_run_failed_and_emits_timeout_error(self) -> None:
+        session = _FakeAsyncSession()
+        user = _seed_user(session)
+        thread = _seed_thread(session, user.user_id)
+
+        fake_wf, _ = _mock_workflow(
+            before_tuple=_make_checkpoint(0, 0),
+            astream_delay_seconds=0.2,
+        )
+        client = TestClient(_make_app(session))
+
+        with (
+            patch("apps.api.stream.service.get_workflow", fake_wf),
+            patch(
+                "apps.api.stream.service.SessionLocal",
+                lambda: _FakeSessionContext(session),
+            ),
+            patch(
+                "apps.api.stream.service.config",
+                SimpleNamespace(
+                    usage=config.usage,
+                    runs=SimpleNamespace(
+                        max_concurrent_runs=config.runs.max_concurrent_runs,
+                        stale_timeout_seconds=config.runs.stale_timeout_seconds,
+                        timeout_seconds=0.05,
+                    ),
+                ),
+            ),
+        ):
+            resp = client.post(
+                "/stream",
+                json={"thread_id": thread.thread_id, "query": "Slow query"},
+                cookies=_auth_cookies(user),
+            )
+
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text)
+        assert events == [("error", {"message": TIMEOUT_ERROR_MESSAGE})]
+        run = next(iter(session.runs.values()))
+        assert run.status == RunStatus.FAILED
+        assert run.finished_at is not None
+
+    def test_workflow_error_emits_generic_error_logs_real_error_and_marks_run_failed(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         session = _FakeAsyncSession()
         user = _seed_user(session)
         thread = _seed_thread(session, user.user_id)
 
-        fake_wf, stats = _mock_workflow(
+        fake_wf, _ = _mock_workflow(
             before_tuple=_make_checkpoint(10, 5),
-            after_tuple=_make_checkpoint(45, 20),
             stream_items=[
                 ("updates", {"retrieval_decider_node": {"retrieval_required": "None"}})
             ],
+            node_token_callbacks=[(35, 15)],
             astream_error=RuntimeError("secret bedrock credentials leaked"),
         )
         client = TestClient(_make_app(session))
 
         with (
-            patch("apps.api.stream.router.get_workflow", fake_wf),
+            patch("apps.api.stream.service.get_workflow", fake_wf),
             patch(
-                "apps.api.stream.router.SessionLocal",
+                "apps.api.stream.service.SessionLocal",
                 lambda: _FakeSessionContext(session),
             ),
         ):
@@ -662,49 +1041,56 @@ class TestStreamingAndUsageRecording:
         captured = capsys.readouterr()
         assert "secret bedrock credentials leaked" in captured.out
 
-        # Used a new checkpointer connection in finally to read after totals.
-        assert stats["connections"] == 2
+        run = next(iter(session.runs.values()))
+        assert run.status == RunStatus.FAILED
+        assert run.finished_at is not None
         assert len(session.usage_events) == 1
         assert session.usage_events[0].input_token_count == 35
         assert session.usage_events[0].output_token_count == 15
 
-    def test_client_disconnect_records_usage_once_over_new_connection(self) -> None:
+    def test_client_disconnect_marks_run_failed_and_updates_thread_timestamp(
+        self,
+    ) -> None:
         session = _FakeAsyncSession()
         user = _seed_user(session)
         thread = _seed_thread(session, user.user_id)
+        run = _seed_run(session, user.user_id, thread.thread_id, status=RunStatus.RUNNING)
 
-        fake_wf, stats = _mock_workflow(
+        fake_wf, _ = _mock_workflow(
             before_tuple=_make_checkpoint(20, 10),
-            after_tuple=_make_checkpoint(60, 25),
             stream_items=[
                 ("updates", {"retrieval_decider_node": {"retrieval_required": "None"}}),
                 ("updates", {"direct_generation_node": {}}),
             ],
+            node_token_callbacks=[(40, 15)],
         )
 
         async def _run() -> None:
             with (
-                patch("apps.api.stream.router.get_workflow", fake_wf),
+                patch("apps.api.stream.service.get_workflow", fake_wf),
                 patch(
-                    "apps.api.stream.router.SessionLocal",
+                    "apps.api.stream.service.SessionLocal",
                     lambda: _FakeSessionContext(session),
                 ),
             ):
-                gen = stream_workflow(user.user_id, thread.thread_id, "Disconnect me")
+                gen = stream_workflow(
+                    user.user_id,
+                    thread.thread_id,
+                    "Disconnect me",
+                    run_id=run.run_id,
+                )
                 first = await gen.__anext__()
                 assert "node_complete" in first
                 await gen.aclose()
 
         asyncio.run(_run())
 
-        assert stats["connections"] == 2
-        assert len(session.usage_events) == 1
-        assert session.usage_events[0].input_token_count == 40
-        assert session.usage_events[0].output_token_count == 15
+        assert run.status == RunStatus.FAILED
+        assert run.finished_at is not None
         assert session.last_update_sql is not None
         assert "now()" in session.last_update_sql.lower()
 
-    def test_error_before_reading_before_totals_skips_usage_recording(self) -> None:
+    def test_error_before_reading_before_totals_marks_run_failed(self) -> None:
         session = _FakeAsyncSession()
         user = _seed_user(session)
         thread = _seed_thread(session, user.user_id)
@@ -715,9 +1101,9 @@ class TestStreamingAndUsageRecording:
         client = TestClient(_make_app(session))
 
         with (
-            patch("apps.api.stream.router.get_workflow", fake_wf),
+            patch("apps.api.stream.service.get_workflow", fake_wf),
             patch(
-                "apps.api.stream.router.SessionLocal",
+                "apps.api.stream.service.SessionLocal",
                 lambda: _FakeSessionContext(session),
             ),
         ):
@@ -733,6 +1119,9 @@ class TestStreamingAndUsageRecording:
         assert events[0][1] == {"message": GENERIC_STREAM_ERROR_MESSAGE}
         assert len(session.usage_events) == 0
         assert stats["connections"] == 1
+        run = next(iter(session.runs.values()))
+        assert run.status == RunStatus.FAILED
+        assert run.finished_at is not None
 
     def test_extract_tokens_from_checkpoint_handles_missing_values(self) -> None:
         assert _extract_tokens_from_checkpoint(None) == (0, 0)
@@ -765,9 +1154,9 @@ class TestStreamingAndUsageRecording:
         client = TestClient(_make_app(session))
 
         with (
-            patch("apps.api.stream.router.get_workflow", fake_wf),
+            patch("apps.api.stream.service.get_workflow", fake_wf),
             patch(
-                "apps.api.stream.router.SessionLocal",
+                "apps.api.stream.service.SessionLocal",
                 lambda: _FakeSessionContext(session),
             ),
         ):

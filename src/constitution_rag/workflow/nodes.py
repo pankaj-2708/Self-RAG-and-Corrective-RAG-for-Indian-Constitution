@@ -1,4 +1,5 @@
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 import asyncio
 import time
 import uuid
@@ -77,6 +78,21 @@ GUARDRAIL_BLOCKED_MESSAGE = (
 GUARDRAIL_PROVIDER_BLOCK_MESSAGE = "Sorry, the model cannot answer this question."
 
 logger = structlog.get_logger(__name__)
+
+
+async def _notify_token_usage(
+    config: RunnableConfig | None, usage: dict | None
+) -> None:
+    """Invoke optional configurable async token-usage callback before the node returns."""
+    if not usage or not config:
+        return
+    callback = (config.get("configurable") or {}).get("on_tokens_used")
+    if callback is None:
+        return
+    in_tokens = int(usage.get("input_tokens") or 0)
+    out_tokens = int(usage.get("output_tokens") or 0)
+    if in_tokens > 0 or out_tokens > 0:
+        await callback(in_tokens, out_tokens)
 
 
 async def _apply_guardrail(text: str, source: str) -> dict:
@@ -217,7 +233,7 @@ async def _invoke_structured(model, schema_cls, messages):
     return parsed, usage
 
 
-async def retrieval_decider_node(state: schema):
+async def retrieval_decider_node(state: schema, config: RunnableConfig | None = None):
     with observe_node_duration("retrieval_decider_node"):
         inp = [
             SystemMessage(content=sys_prompt_for_retrieval_decider_node),
@@ -227,6 +243,7 @@ async def retrieval_decider_node(state: schema):
             retrieval_decider_model, schema_for_retrieval_decider_node, inp
         )
         record_llm_tokens("retrieval_decider_node", usage)
+        await _notify_token_usage(config, usage)
         return {
             "retrieval_required": res.retrieval_required,
             "input_tokens": usage.get("input_tokens", 0),
@@ -242,7 +259,9 @@ async def retrieval_decider_node(state: schema):
         }
 
 
-async def generate_retriever_query_node(state: schema):
+async def generate_retriever_query_node(
+    state: schema, config: RunnableConfig | None = None
+):
     with observe_node_duration("generate_retriever_query_node"):
         inp = [
             SystemMessage(content=sys_prompt_for_retriever_query_node),
@@ -252,6 +271,7 @@ async def generate_retriever_query_node(state: schema):
             query_gen_model, schema_for_retriever_query_node, inp
         )
         record_llm_tokens("generate_retriever_query_node", usage)
+        await _notify_token_usage(config, usage)
         # Enforce configured max queries hyperparameter
         max_queries = (
             state.get("max_retriever_queries")
@@ -349,7 +369,7 @@ def aggregate_retrieval(state: schema):
     return {}
 
 
-async def direct_generation_node(state: schema):
+async def direct_generation_node(state: schema, config: RunnableConfig | None = None):
     with observe_node_duration("direct_generation_node"):
         summary = state.get("local_memory_summary") or ""
         history_msgs = state.get("messages") or []
@@ -371,6 +391,7 @@ async def direct_generation_node(state: schema):
         response = await generation_model.ainvoke(prompt_msgs)
         usage = response.usage_metadata or {}
         record_llm_tokens("direct_generation_node", usage)
+        await _notify_token_usage(config, usage)
         return {
             "generated_response": _extract_r1_text(response.content),
             "input_tokens": usage.get("input_tokens", 0),
@@ -404,7 +425,7 @@ def fanout_relevant_node(state: schema):
     return lst
 
 
-async def is_relevant_node(inp):
+async def is_relevant_node(inp, config: RunnableConfig | None = None):
     with observe_node_duration("is_relevant_node"):
         sys_prompt = SystemMessage(content=sys_prompt_for_is_relevant_node)
         hmn_prompt = (
@@ -417,6 +438,7 @@ async def is_relevant_node(inp):
             [sys_prompt, HumanMessage(content=hmn_prompt)],
         )
         record_llm_tokens("is_relevant_node", usage)
+        await _notify_token_usage(config, usage)
         RAG_RELEVANCE_SCORE.observe(res.relevance_score)
 
         out = {
@@ -446,7 +468,7 @@ def aggregate_relevance(state):
     }
 
 
-async def answer_from_context_node(state: schema):
+async def answer_from_context_node(state: schema, config: RunnableConfig | None = None):
     with observe_node_duration("answer_from_context_node"):
         contexts = state["relevant_contexts"]
         sys_prompt = SystemMessage(content=sys_prompt_for_answer_from_context_node)
@@ -483,6 +505,7 @@ async def answer_from_context_node(state: schema):
             context_answer_model, schema_for_answer_from_context_node, inp
         )
         record_llm_tokens("answer_from_context_node", usage)
+        await _notify_token_usage(config, usage)
         return {
             "generated_response": res.response,
             "input_tokens": usage.get("input_tokens", 0),
@@ -490,7 +513,9 @@ async def answer_from_context_node(state: schema):
         }
 
 
-async def check_answer_grounded_node(state: schema):
+async def check_answer_grounded_node(
+    state: schema, config: RunnableConfig | None = None
+):
     with observe_node_duration("check_answer_grounded_node"):
         if state["max_retry_for_groundness_checking"] <= 0:
             RAG_GROUNDING_CHECKS_TOTAL.labels(result="max_retries_exhausted").inc()
@@ -518,6 +543,7 @@ async def check_answer_grounded_node(state: schema):
             [sys_prompt, human_pr],
         )
         record_llm_tokens("check_answer_grounded_node", usage)
+        await _notify_token_usage(config, usage)
         RAG_GROUNDING_CHECKS_TOTAL.labels(result=str(res.is_grounded)).inc()
 
         return {
@@ -528,7 +554,7 @@ async def check_answer_grounded_node(state: schema):
         }
 
 
-async def revise_answer_node(state: schema):
+async def revise_answer_node(state: schema, config: RunnableConfig | None = None):
     with observe_node_duration("revise_answer_node"):
         if state["max_retry_for_groundness_checking"] <= 0:
             return {
@@ -559,6 +585,7 @@ async def revise_answer_node(state: schema):
             [sys_prompt, human_pr],
         )
         record_llm_tokens("revise_answer_node", usage)
+        await _notify_token_usage(config, usage)
 
         return {
             "generated_response": revised_answer.revised_response,
@@ -571,7 +598,7 @@ async def revise_answer_node(state: schema):
         }
 
 
-async def is_answer_relevant_node(state: schema):
+async def is_answer_relevant_node(state: schema, config: RunnableConfig | None = None):
     with observe_node_duration("is_answer_relevant_node"):
         if state["max_retry_for_answer_relevant_checking"] <= 0:
             RAG_ANSWER_RELEVANCE_CHECKS_TOTAL.labels(
@@ -598,6 +625,7 @@ async def is_answer_relevant_node(state: schema):
             [sys_prompt, human_pr],
         )
         record_llm_tokens("is_answer_relevant_node", usage)
+        await _notify_token_usage(config, usage)
         RAG_ANSWER_RELEVANCE_CHECKS_TOTAL.labels(
             result="relevant" if res.is_relevant else "irrelevant"
         ).inc()
@@ -609,7 +637,7 @@ async def is_answer_relevant_node(state: schema):
         }
 
 
-async def rewrite_answer_node(state: schema):
+async def rewrite_answer_node(state: schema, config: RunnableConfig | None = None):
     with observe_node_duration("rewrite_answer_node"):
         RAG_RETRY_LOOPS_TOTAL.labels(loop="answer_relevance").inc()
         contexts = state["relevant_contexts"]
@@ -633,6 +661,7 @@ async def rewrite_answer_node(state: schema):
             [sys_prompt, human_pr],
         )
         record_llm_tokens("rewrite_answer_node", usage)
+        await _notify_token_usage(config, usage)
         return {
             "generated_response": res.rewritten_response,
             "max_retry_for_answer_relevant_checking": state[
@@ -644,7 +673,9 @@ async def rewrite_answer_node(state: schema):
         }
 
 
-async def generate_web_search_query_node(state: schema):
+async def generate_web_search_query_node(
+    state: schema, config: RunnableConfig | None = None
+):
     with observe_node_duration("generate_web_search_query_node"):
         inp = [
             SystemMessage(content=sys_prompt_for_web_search_query_node),
@@ -654,6 +685,7 @@ async def generate_web_search_query_node(state: schema):
             query_gen_model, schema_for_web_search_query_node, inp
         )
         record_llm_tokens("generate_web_search_query_node", usage)
+        await _notify_token_usage(config, usage)
         res = parsed.web_search_queries[:3]
         return {
             "web_search_queries": res,
@@ -727,7 +759,9 @@ def memory_node(state: schema):
     }
 
 
-async def modify_short_term_memory_node(state: schema):
+async def modify_short_term_memory_node(
+    state: schema, config: RunnableConfig | None = None
+):
     with observe_node_duration("modify_short_term_memory_node"):
         RAG_MEMORY_SUMMARIZATIONS_TOTAL.inc()
         summary = state.get("local_memory_summary") or "No prior summary."
@@ -751,6 +785,7 @@ async def modify_short_term_memory_node(state: schema):
         response = await generation_model.ainvoke(prompt)
         usage = response.usage_metadata or {}
         record_llm_tokens("modify_short_term_memory_node", usage)
+        await _notify_token_usage(config, usage)
         updated_summary = _extract_r1_text(response.content)
 
         return {

@@ -1,8 +1,26 @@
 from datetime import datetime
+from enum import StrEnum
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Uuid, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Uuid,
+    func,
+    text,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class RunStatus(StrEnum):
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    QUOTA_EXCEEDED = "quota_exceeded"
 
 
 class BaseClass(DeclarativeBase):
@@ -74,4 +92,37 @@ class UsageEvents(BaseClass):
 
     __table_args__ = (
         Index("ix_usage_events_user_id_created_at", "user_id", "created_at"),
+    )
+
+
+class Run(BaseClass):
+    __tablename__ = "runs"
+
+    run_id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String, ForeignKey("user.user_id"), nullable=False
+    )
+    thread_id: Mapped[str] = mapped_column(
+        String, ForeignKey("threads.thread_id"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        Index("ix_runs_user_id_status", "user_id", "status"),
+        Index(
+            "uq_runs_thread_id_running",
+            "thread_id",
+            unique=True,
+            postgresql_where=text("status = 'running'"),
+        ),
+        CheckConstraint(
+            "status IN ('running', 'completed', 'failed', 'quota_exceeded')",
+            name="ck_runs_status",
+        ),
     )

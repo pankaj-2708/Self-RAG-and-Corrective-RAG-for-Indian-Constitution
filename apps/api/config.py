@@ -79,6 +79,15 @@ class UsageConfig:
     thread_title_length: int = 60
 
 
+@dataclass(frozen=True)
+class RunsConfig:
+    """Concurrency, execution timeout, and stale-run reaper settings."""
+
+    max_concurrent_runs: int = 3
+    timeout_seconds: int = 300
+    stale_timeout_seconds: int = 360
+
+
 AppEnv = Literal["development", "test", "production"]
 
 
@@ -161,6 +170,7 @@ class AppConfig:
     streaming: StreamingConfig = field(default_factory=StreamingConfig)
     threads: ThreadsConfig = field(default_factory=ThreadsConfig)
     usage: UsageConfig = field(default_factory=UsageConfig)
+    runs: RunsConfig = field(default_factory=RunsConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
 
@@ -301,6 +311,21 @@ def _load_telemetry_config() -> TelemetryConfig:
     )
 
 
+def _load_runs_config() -> RunsConfig:
+    """Load run concurrency and timeout configuration from environment variables."""
+    return RunsConfig(
+        max_concurrent_runs=_parse_int(
+            os.getenv("RUNS_MAX_CONCURRENT"), default=3
+        ),
+        timeout_seconds=_parse_int(
+            os.getenv("RUNS_TIMEOUT_SECONDS"), default=300
+        ),
+        stale_timeout_seconds=_parse_int(
+            os.getenv("RUNS_STALE_TIMEOUT_SECONDS"), default=360
+        ),
+    )
+
+
 def load_config() -> AppConfig:
     """Load environment variables and return an AppConfig with defaults."""
     env = _load_env()
@@ -310,6 +335,7 @@ def load_config() -> AppConfig:
         cors=_load_cors_config(),
         database=_load_database_config(env.app_env),
         usage=_load_usage_config(),
+        runs=_load_runs_config(),
         telemetry=_load_telemetry_config(),
     )
 

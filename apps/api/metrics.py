@@ -49,6 +49,18 @@ AUTH_FAILURES_TOTAL = Counter(
     ["reason"],
 )
 
+RUNS_REJECTED_TOTAL = Counter(
+    "runs_rejected_total",
+    "Total runs rejected at admission by reason.",
+    ["reason"],
+)
+
+RUNS_COMPLETED_TOTAL = Counter(
+    "runs_completed_total",
+    "Total runs finalized by terminal status.",
+    ["status"],
+)
+
 
 def setup_prometheus(app: FastAPI) -> None:
     """Attach default HTTP + Python/process metrics and expose /metrics."""
